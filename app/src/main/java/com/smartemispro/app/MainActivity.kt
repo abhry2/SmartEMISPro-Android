@@ -23,9 +23,35 @@ class MainActivity : Activity() {
     private lateinit var web: WebView
     private lateinit var identity: TextView
     private var pageGeneration = 0
+    private lateinit var license: TextView
+    private val licenseExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private var licenseGeneration = 0
+    private fun resetLicense(message: String = "لم يتم التحقق من الاشتراك") {
+        licenseGeneration++
+        license.text = message
+    }
+    private fun checkLicense(email: String, page: Int) {
+        val requestId = ++licenseGeneration
+        license.text = "جارٍ التحقق من الاشتراك…"
+        licenseExecutor.execute {
+            val status = runCatching { LicenseClient.status(email) }.getOrDefault("error")
+            runOnUiThread {
+                if (isFinishing || isDestroyed || page != pageGeneration || requestId != licenseGeneration || !isEmis(web.url)) return@runOnUiThread
+                license.text = when (status) {
+                    "active" -> "الاشتراك فعّال ✓"
+                    "pending" -> "طلب الاشتراك قيد المراجعة"
+                    "scheduled" -> "الاشتراك مجدول — لم يبدأ بعد"
+                    "expired" -> "انتهت صلاحية الاشتراك"
+                    "unlicensed" -> "لا يوجد اشتراك فعّال"
+                    else -> "تعذر التحقق من الاشتراك؛ اضغط تحديث الهوية للمحاولة مجددًا."
+                }
+            }
+        }
+    }
     private fun isEmis(url: String?): Boolean = url?.let { Uri.parse(it).let { u -> u.scheme == "https" && u.host == "emis.unrwa.org" && (u.port == -1 || u.port == 443) } } == true
     private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
     private fun readIdentity() {
+        resetLicense()
         if (!isEmis(web.url)) return
         val generation = ++pageGeneration
         val script = assets.open("identity.js").bufferedReader().use { it.readText() }
@@ -39,6 +65,7 @@ class MainActivity : Activity() {
                     val name = data.optString("name")
                     val email = data.optString("email")
                     identity.text = if (email.isNotBlank()) "أهلًا بك${if (name.isNotBlank()) "، $name" else ""}\n$email" else "${if (name.isNotBlank()) "أهلًا بك، $name\n" else ""}تعذر قراءة البريد؛ افتح حسابك في EMIS ثم اضغط تحديث الهوية."
+                    if (email.isNotBlank()) checkLicense(email, generation)
                 } else if (attempt < 24) web.postDelayed({ poll(attempt + 1) }, 500)
                 else identity.text = "تعذر قراءة الهوية؛ جرّب تحديث الهوية."
             }
@@ -57,14 +84,16 @@ class MainActivity : Activity() {
         }
         val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL; setBackgroundColor(Color.rgb(22,59,105)); setPadding(dp(10),dp(6),dp(10),dp(6)) }
         header.addView(ImageView(this).apply { setImageResource(R.drawable.emis_logo); contentDescription = "Smart EMIS Pro" }, LinearLayout.LayoutParams(dp(40),dp(40)))
-        header.addView(TextView(this).apply { text = "Smart EMIS Pro • 0.2.0"; textSize = 18f; setTextColor(Color.WHITE); setPadding(dp(8),0,0,0) }, LinearLayout.LayoutParams(0,-2,1f))
+        header.addView(TextView(this).apply { text = "Smart EMIS Pro • 0.3.0"; textSize = 18f; setTextColor(Color.WHITE); setPadding(dp(8),0,0,0) }, LinearLayout.LayoutParams(0,-2,1f))
         val toggle = Button(this).apply { text = "الأدوات" }
         header.addView(toggle)
         root.addView(header)
         val tools = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(8),0,dp(8),0) }
         identity = TextView(this).apply { text = "سجّل الدخول إلى EMIS"; textSize = 15f; setTextIsSelectable(true) }
         tools.addView(identity)
-        val refresh = Button(this).apply { text = "تحديث الهوية"; setOnClickListener { readIdentity() } }
+        license = TextView(this).apply { text = "لم يتم التحقق من الاشتراك"; textSize = 15f; setPadding(0, dp(6), 0, dp(6)) }
+        tools.addView(license)
+        val refresh = Button(this).apply { text = "تحديث الهوية والاشتراك"; setOnClickListener { readIdentity() } }
         tools.addView(refresh)
         val reload = Button(this).apply { text = "إعادة تحميل EMIS" }
         tools.addView(reload)
@@ -78,6 +107,7 @@ class MainActivity : Activity() {
         web.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 pageGeneration++
+                resetLicense()
                 identity.text = "جارٍ تحميل الصفحة…"
             }
             override fun onPageFinished(view: WebView, url: String?) {
@@ -97,6 +127,7 @@ class MainActivity : Activity() {
         setContentView(root)
         if (savedInstanceState == null || web.restoreState(savedInstanceState) == null) web.loadUrl(home)
     }
+    override fun onDestroy() { pageGeneration++; licenseGeneration++; licenseExecutor.shutdownNow(); super.onDestroy() }
     override fun onPause() { CookieManager.getInstance().flush(); super.onPause() }
     override fun onSaveInstanceState(outState: Bundle) { web.saveState(outState); super.onSaveInstanceState(outState) }
     @Deprecated("Deprecated in Java") override fun onBackPressed() { if (web.canGoBack()) web.goBack() else super.onBackPressed() }
