@@ -38,7 +38,9 @@ class MainActivity : Activity() {
         web.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
-                if (uri.scheme == "https" && uri.host.equals("emis.unrwa.org", ignoreCase = true)) return false
+                val host = uri.host?.lowercase(java.util.Locale.ROOT)
+                val allowedHosts = setOf("emis.unrwa.org", "login.microsoftonline.com")
+                if (uri.scheme == "https" && host in allowedHosts) return false
                 if (request.isForMainFrame) Toast.makeText(this@MainActivity, "رابط خارج نطاق EMIS: ${uri.host ?: ""}", Toast.LENGTH_LONG).show()
                 return true
             }
