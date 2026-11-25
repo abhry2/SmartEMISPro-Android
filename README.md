@@ -1,2 +1,2 @@
-# SmartEMISPro-Android
-Android companion app for Smart EMIS Pro
+# Smart EMIS Pro Android — 0.1.0
+Private test prototype: opens https://emis.unrwa.org/ in an Android WebView. No licensing, grade extraction, payment or Excel export implemented. No Cloudflare changes. External navigation is blocked until authentication requirements are verified. Android 10+; target/compile 36. GitHub Actions builds a debug APK; no store publishing. Upload source files including .github/workflows/build-apk.yml to main, then open Actions. Download the artifact from a successful run and unzip to obtain app-debug.apk.
