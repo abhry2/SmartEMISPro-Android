@@ -1,7 +1,21 @@
 package com.smartemispro.app
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.res.ColorStateList
+import android.widget.ProgressBar
+import android.widget.ScrollView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.io.ByteArrayOutputStream
+import android.content.Intent
+import android.util.Base64
 import android.os.Bundle
+import android.os.SystemClock
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebResourceRequest
@@ -11,6 +25,12 @@ import android.widget.TextView
 import android.widget.Button
 import android.widget.Toast
 import android.view.ViewGroup
+import android.view.Gravity
+import android.view.MotionEvent
+import android.text.TextUtils
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import kotlin.math.abs
 import android.view.WindowInsets
 import android.graphics.Color
 import android.widget.ImageView
@@ -24,26 +44,1219 @@ class MainActivity : Activity() {
     private lateinit var identity: TextView
     private var pageGeneration = 0
     private lateinit var license: TextView
+    private lateinit var batchButton: Button
+    private lateinit var importButton: Button
+    private lateinit var importRow: LinearLayout
+    private lateinit var importLabel: TextView
+    private lateinit var importProgress: ProgressBar
+    private lateinit var importStop: Button
+    private var wholeImport = false
+    private var importNavigating = false
+    private var importCommand = false
+    private var importApproved = false
+    private var importStartedAt = 0L
+    private var importLastResult: JSONObject? = null
+    private var importReadRetries = 0
+    private var importPlanCount = 0
+    private var importLicenseVerifiedAt = 0L
+    private var importProcessedCount = 0
+    private var importVerifiedCount = 0
+    private lateinit var batchStatusRow: LinearLayout
+    private lateinit var batchStatus: TextView
+    private lateinit var batchProgress: ProgressBar
+    private lateinit var batchCancel: TextView
+    private var navigationEpoch=0
+    private var finishedNavigation=-1
+    private val diagnosticPrefs by lazy { getSharedPreferences("local_export_diagnostics", MODE_PRIVATE) }
+    private val diagnosticLog by lazy {
+        ArrayDeque(diagnosticPrefs.getString("last_run","").orEmpty()
+            .lineSequence().filter { it.isNotBlank() }.toList().takeLast(180))
+    }
+    private val diagnosticClock=SimpleDateFormat("HH:mm:ss", Locale.ROOT)
+    private val versionLabel = "0.5.11"
+    private var logLinesView:TextView? = null
+    private var logReportView:TextView? = null
+    private var workLogDialog:AlertDialog? = null
+
+    private fun exportEvent(code: String, first: Int? = null, total: Int? = null) {
+        // Copyable diagnostics contain only codes and counters, not URLs, names, IDs or marks.
+        if(!code.matches(Regex("[a-zA-Z0-9_:-]{1,48}")))return
+        val counts=if(first!=null) " ${first.coerceIn(0,9999)}"+(total?.let { "/${it.coerceIn(0,9999)}" }?:"") else ""
+        diagnosticLog.addLast("${diagnosticClock.format(Date())}  $code$counts")
+        if(diagnosticLog.size>180)diagnosticLog.removeFirst()
+        diagnosticPrefs.edit().putString("last_run",diagnosticLog.joinToString("\n")).apply()
+        refreshWorkLog()
+    }
+
+    private fun logText()="Smart EMIS Pro $versionLabel\nAndroid ${android.os.Build.VERSION.SDK_INT}\n"+
+        diagnosticLog.joinToString("\n").ifBlank { "لسه ما في نشاط مسجّل." }
+
+    private fun reportKey(): String? = teacherEmail?.takeIf { it.isNotBlank() }?.let {
+        "last_import_report_"+ExportCheckpointStore.account(it)
+    }
+
+    private fun refreshWorkLog() {
+        logLinesView?.text=logText()
+        logReportView?.let { view ->
+            val report=reportKey()?.let { diagnosticPrefs.getString(it,null) }
+            view.visibility=if(report.isNullOrEmpty()) View.GONE else View.VISIBLE
+            view.text=report?.let { "آخر نتيجة رفع\n$it" }
+        }
+    }
+
+    private fun showWorkLog() {
+        if(isDestroyed || isFinishing || workLogDialog?.isShowing==true)return
+        val content=LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            setPadding(dp(18),dp(8),dp(18),dp(14))
+        }
+        logReportView=TextView(this).apply {
+            textSize=14f; setTextColor(ink); textDirection=View.TEXT_DIRECTION_RTL
+            setPadding(0,0,0,dp(14))
+        }.also { content.addView(it) }
+        logLinesView=TextView(this).apply {
+            setTextIsSelectable(true); setTextColor(ink); textSize=12f
+            typeface=Typeface.MONOSPACE
+            textDirection=View.TEXT_DIRECTION_LTR
+        }.also { content.addView(it) }
+        refreshWorkLog()
+        val scroll=ScrollView(this).apply { addView(content) }
+        workLogDialog=AlertDialog.Builder(this).setTitle("سجل السحب والرفع")
+            .setView(scroll)
+            .setNeutralButton("نسخ السجل"){_,_->
+                (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+                    .setPrimaryClip(ClipData.newPlainText("Smart EMIS operation log",logText()))
+                Toast.makeText(this,"تم نسخ السجل بدون أسماء الطلاب وعلاماتهم.",Toast.LENGTH_SHORT).show()
+            }
+            .setPositiveButton("إغلاق",null)
+            .setOnDismissListener { logLinesView=null; logReportView=null; workLogDialog=null }
+            .show()
+    }
+    private fun showBatchProgress(label: String, done: Int? = null, total: Int? = null) {
+        batchStatus.text=label
+        batchStatusRow.visibility=View.VISIBLE
+        if(::batchCancel.isInitialized)batchCancel.visibility=if(done==100&&total==100)View.GONE else View.VISIBLE
+        val known=done!=null&&total!=null&&total>0
+        batchProgress.isIndeterminate=!known
+        if(known){batchProgress.max=total!!;batchProgress.progress=done!!.coerceIn(0,total)}
+    }
+    private var activityResumed = false
+    private var keepScreenForBatchExport = false
+    private var keepScreenForImport = false
+    private fun updateExportScreenPolicy() {
+        val flag = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        if ((keepScreenForBatchExport || keepScreenForImport) && activityResumed) window.addFlags(flag)
+        else window.clearFlags(flag)
+    }
+    private fun holdScreenForBatchExport(on: Boolean) {
+        if (keepScreenForBatchExport == on) return
+        keepScreenForBatchExport = on
+        updateExportScreenPolicy()
+        exportEvent(if(on) "EXPORT_SCREEN_KEEP_ON" else "EXPORT_SCREEN_NORMAL")
+    }
+    private fun holdScreenForImport(on: Boolean) {
+        if (keepScreenForImport == on) return
+        keepScreenForImport = on
+        updateExportScreenPolicy()
+        exportEvent(if(on) "IMPORT_SCREEN_KEEP_ON" else "IMPORT_SCREEN_NORMAL")
+    }
+    private val pendingExports by lazy { PendingExportStore(applicationContext) }
+    private var exportServiceStarted = false
+    private val exportCheckpoints by lazy { ExportCheckpointStore(applicationContext) }
+    private val nativeExportHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var startCleanBatch = false
+    private var lastExportResume = 0L
+    private var exportRendererPolicy: Pair<Int,Boolean>? = null
+
+    private fun protectExportRenderer() {
+        if(exportRendererPolicy != null) return
+        exportRendererPolicy=web.rendererRequestedPriority to web.rendererPriorityWaivedWhenNotVisible
+        web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT,false)
+    }
+    private fun restoreExportRenderer() {
+        exportRendererPolicy?.let { (priority,waived) ->
+            runCatching { web.setRendererPriorityPolicy(priority,waived) }
+        }
+        exportRendererPolicy=null
+    }
+    private lateinit var savePendingButton: Button
+
+    private fun beginExportService(upload: Boolean = false) {
+        if (exportServiceStarted) return
+        exportServiceStarted = activityResumed && ExportForegroundService.begin(this,upload)
+        if (!exportServiceStarted) return
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            val prefs = getSharedPreferences("export_notification_prompt", MODE_PRIVATE)
+            if (!prefs.getBoolean("asked",false)) {
+                prefs.edit().putBoolean("asked",true).apply()
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),451)
+            }
+        }
+    }
+
+    private fun endExportService() {
+        if (exportServiceStarted) ExportForegroundService.end(this)
+        exportServiceStarted = false
+    }
+
+    private fun showPendingWorkbookChoices() {
+        if (exportBusy || !pendingExports.exists()) return
+        AlertDialog.Builder(this).setTitle("ملف Excel جاهز")
+            .setItems(arrayOf("حفظ الملف", "حذف النسخة المؤقتة")) { _, which ->
+                if (which == 0) recoverPendingWorkbook()
+                else AlertDialog.Builder(this).setMessage("حذف الملف المؤقت غير المحفوظ؟")
+                    .setNegativeButton("رجوع",null).setPositiveButton("حذف") { _, _ ->
+                        pendingExports.delete()
+                        ExportForegroundService.clearReady(this)
+                        updateExportButton()
+                    }.show()
+            }.setNegativeButton("رجوع",null).show()
+    }
+
+    private fun recoverPendingWorkbook() {
+        if (exportBusy || !activityResumed) return
+        val account = teacherEmail
+        if (account.isNullOrBlank() || !activeLicense) {
+            Toast.makeText(this,"سجّل الدخول بحساب EMIS اللي سحب الدفتر أولًا.",Toast.LENGTH_LONG).show()
+            return
+        }
+        exportBusy=true
+        updateExportButton()
+        val token=++exportGeneration
+        licenseExecutor.execute {
+            val workbook=runCatching { pendingExports.load(account) }.getOrNull()
+            runOnUiThread {
+                if(isDestroyed || isFinishing || token!=exportGeneration) return@runOnUiThread
+                if(workbook==null) { finishExport("الملف المؤقت غير متاح لهذا الحساب. افتح الحساب اللي سحب الدفتر."); return@runOnUiThread }
+                pendingWorkbook=workbook.payload
+                pendingWorkbookName=workbook.name
+                savingBatch=workbook.isBatch
+                exportEmptyBooks=workbook.emptyBooks
+                // This call is directly requested by the teacher. If they switch apps again
+                // before the read completes, keep it private for another explicit retry.
+                if(activityResumed) maybeOpenWorkbookPicker() else finishExport()
+            }
+        }
+    }
+    private var pendingWorkbookName: String? = null
+    private var savePickerOpen = false
+    private var startBatchAfterNavigation = false
+    private var exportEmptyBooks = 0
+    private lateinit var refreshButton: Button
+    private var reloading = false
+    private val ink = Color.rgb(38,70,83)
+    private val muted = Color.rgb(75,97,106)
+    private val tealText = Color.rgb(20,91,81)
+
+    private fun rounded(color: Int, radius: Int) = GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radius).toFloat()
+    }
+    private fun showLicense(label: String, active: Boolean = false) {
+        license.text = label
+        license.setTextColor(if (active) tealText else muted)
+        license.background = rounded(if (active) Color.rgb(221,244,237) else Color.rgb(236,241,242), 12)
+    }
+
+    private fun reloadCurrentPage() {
+        if (exportBusy || reloading) return
+        reloading = true
+        pageGeneration++
+        resetLicense("جارٍ التحديث…")
+        identity.text = "جارٍ تحميل الصفحة…"
+        updateExportButton()
+        if (web.url == null) web.loadUrl(home) else web.reload()
+    }
+
+    // Start only at the page top, accept a deliberate vertical pull, and ignore multi-touch.
+    private fun addPullToRefresh() {
+        var startX = 0f
+        var startY = 0f
+        var tracking = false
+        web.setOnTouchListener { view, event ->
+            if (collectingBatch || importCommand) return@setOnTouchListener true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    tracking = !exportBusy && !reloading && isEmis(web.url) && !view.canScrollVertically(-1)
+                    startX = event.x
+                    startY = event.y
+                }
+                MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> tracking = false
+                MotionEvent.ACTION_MOVE -> {
+                    if (event.y < startY - dp(12) || abs(event.x - startX) > dp(72) || view.canScrollVertically(-1)) tracking = false
+                }
+                MotionEvent.ACTION_UP -> {
+                    val pulled = tracking && event.y - startY >= dp(92) &&
+                        abs(event.x - startX) <= dp(64) && !view.canScrollVertically(-1)
+                    tracking = false
+                    if (pulled) {
+                        val page = pageGeneration
+                        // Leave a focused grade or login field alone rather than discard an edit.
+                        web.evaluateJavascript("Boolean(document.activeElement?.matches('input, textarea, select, [contenteditable=true]'))") { editing ->
+                            if (editing == "false" && page == pageGeneration && !isDestroyed) reloadCurrentPage()
+                        }
+                    }
+                }
+            }
+            false
+        }
+    }
+    private var teacherEmail: String? = null
+    private var activeLicense = false
+    private var exportGeneration = 0
+    private var exportBusy = false
+    private var collectingBatch = false
+    private var savingBatch = false
+    private var pickingImport: Pair<Int, Int>? = null
+    private val openWorkbookRequest = 411
+    private val importLimitBytes = 8 * 1024 * 1024
+    private val outputB64Limit = 12 * 1024 * 1024
+    private var pendingWorkbook: ByteArray? = null
+    private val saveWorkbookRequest = 410
+    private val xlsxMime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    private val marksPath = "/Student/Assessment/FillTaughtStudentMarks"
+
+    private fun updateExportButton() {
+        val ready = activeLicense && !exportBusy && !reloading
+        if (::batchButton.isInitialized) batchButton.isEnabled = ready
+        if (::importButton.isInitialized) importButton.isEnabled = ready
+        if (::refreshButton.isInitialized) refreshButton.isEnabled = !exportBusy && !reloading
+        if (::savePendingButton.isInitialized) {
+            val fileReady = !exportBusy && pendingExports.exists()
+            val canResume = ready && !fileReady && hasExportCheckpoint()
+            savePendingButton.visibility = if(fileReady || canResume) View.VISIBLE else View.GONE
+            savePendingButton.text = if(fileReady) "حفظ ملف Excel الجاهز" else "استئناف سحب الدفتر"
+        }
+    }
+    private fun finishExport(message: String? = null) {
+        holdScreenForBatchExport(false)
+        holdScreenForImport(false)
+        if (!startBatchAfterNavigation) {
+            endExportService()
+            restoreExportRenderer()
+        }
+        exportBusy = false
+        collectingBatch = false
+        wholeImport = false
+        importCommand = false
+        importApproved = false
+        importStartedAt = 0L
+        importLastResult = null
+        importReadRetries = 0
+        importPlanCount = 0
+        importLicenseVerifiedAt = 0L
+        importProcessedCount = 0
+        importVerifiedCount = 0
+        if (::importRow.isInitialized) importRow.visibility = View.GONE
+        pickingImport = null
+        pendingWorkbook = null
+        pendingWorkbookName = null
+        savePickerOpen = false
+        if (::batchStatusRow.isInitialized) batchStatusRow.visibility = View.GONE
+        updateExportButton()
+        if (message != null && !isFinishing && !isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+    private fun maybeOpenWorkbookPicker() {
+        val name = pendingWorkbookName ?: return
+        if (!activityResumed || savePickerOpen || pendingWorkbook == null || isFinishing || isDestroyed) return
+        savePickerOpen = true
+        runCatching {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type=xlsxMime
+                putExtra(Intent.EXTRA_TITLE,name)
+            },saveWorkbookRequest)
+        }.onFailure { finishExport("تعذّر فتح نافذة حفظ الملف.") }
+    }
+    private fun cancelBatch() {
+        if(startBatchAfterNavigation&&!collectingBatch){
+            startBatchAfterNavigation=false
+            exportEvent("cancel-opening")
+            finishExport("أُلغي سحب دفتر العلامات.")
+            return
+        }
+        if(!collectingBatch) return
+        exportEvent("cancel")
+        val current=exportGeneration
+        exportGeneration++
+        web.evaluateJavascript("if(window.__smartEmisAndroidExport?.id===$current) delete window.__smartEmisAndroidExport;",null)
+        finishExport("أُلغي سحب دفتر العلامات.")
+    }
+    private fun onMarksPage() = isEmis(web.url) &&
+        Uri.parse(web.url ?: "").path.orEmpty().trimEnd('/').equals(marksPath, ignoreCase = true)
+    private fun asset(name: String) = assets.open(name).bufferedReader().use { it.readText() }
+    private fun operationCurrent(request: Int, page: Int) =
+        !isDestroyed && !isFinishing && request == exportGeneration && page == pageGeneration && onMarksPage()
+    private fun markPageHint(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        web.loadUrl(home.trimEnd('/') + marksPath)
+    }
+    private fun hasExportCheckpoint(): Boolean =
+        teacherEmail?.let { email -> runCatching { exportCheckpoints.has(ExportCheckpointStore.account(email)) }.getOrDefault(false) } == true
+
+    private fun askBatchExport() {
+        if (!activeLicense || exportBusy) return
+        if (pendingExports.exists()) { showPendingWorkbookChoices(); return }
+        val resumable=hasExportCheckpoint()
+        fun launch(clear: Boolean) {
+            startCleanBatch=clear
+            exportEvent("start")
+            beginExportService()
+            if (onMarksPage()) startAssessmentExport(true)
+            else {
+                startBatchAfterNavigation=true
+                exportEvent("open-marks")
+                showBatchProgress("جارٍ فتح صفحة العلامات…")
+                web.loadUrl(home.trimEnd('/')+marksPath)
+            }
+        }
+        AlertDialog.Builder(this)
+            .setTitle("سحب دفتر العلامات")
+            .setMessage(if(resumable)
+                "فيه تقدّم محفوظ. استأنف بدل ما تعيد المواد المكتملة لنفس الحساب والمدرسة والسنة. الشاشة بتضل شغّالة خلال السحب داخل التطبيق."
+                else "سيُسحب دفتر العلامات في ملف Excel واحد. الشاشة بتضل شغّالة خلال السحب داخل التطبيق. احفظ أي تعديلات يدوية في EMIS قبل البدء.")
+            .setNegativeButton("إلغاء", null)
+            .apply { if(resumable) setNeutralButton("ابدأ من جديد") { _,_ -> launch(true) } }
+            .setPositiveButton(if(resumable)"استئناف السحب" else "ابدأ السحب") { _,_ -> launch(false) }
+            .show()
+    }
+    private fun startAssessmentExport(batch: Boolean = false) {
+        val email = teacherEmail ?: return
+        if (!activeLicense || exportBusy || !isEmis(web.url)) return
+        if (!onMarksPage()) {
+            markPageHint("اختَر الصف والشعبة والمادة والتقييم، وبعد ظهور الجدول اضغط زر السحب.")
+            return
+        }
+        if(pendingExports.exists()) { endExportService(); showPendingWorkbookChoices(); return }
+        beginExportService()
+        protectExportRenderer()
+        val account=if(batch)ExportCheckpointStore.account(email) else null
+        val resetCheckpoint=batch && startCleanBatch
+        startCleanBatch=false
+        val request = ++exportGeneration
+        val page = pageGeneration
+        exportBusy = true
+        collectingBatch = batch
+        if(batch) holdScreenForBatchExport(true)
+        savingBatch = batch
+        exportEmptyBooks = 0
+        updateExportButton()
+        if (batch) {
+            exportEvent("license-check")
+            showBatchProgress("جارٍ التحقق من الاشتراك…")
+        }
+        licenseExecutor.execute {
+            val status = runCatching { LicenseClient.status(email) }.getOrDefault("error")
+            val records=if(status=="active"&&account!=null) runCatching {
+                if(resetCheckpoint)exportCheckpoints.clear(account)
+                exportCheckpoints.read(account)
+            }.getOrDefault(emptyList()) else emptyList()
+            runOnUiThread {
+                if (isFinishing || isDestroyed || request != exportGeneration || page != pageGeneration || !isEmis(web.url)) return@runOnUiThread
+                if (status != "active") {
+                    if(batch)exportEvent("license-not-active")
+                    resetLicense("تعذّر التحقق")
+                    finishExport("توقّف التصدير قبل إنشاء الملف.")
+                    return@runOnUiThread
+                }
+                if(batch){
+                    exportEvent("script-load")
+                    showBatchProgress("جارٍ تجهيز قوائم EMIS…")
+                }
+                if(records.isEmpty()) evaluateAssessment(request,page,batch,account)
+                else stageResumeRecords(request,page,account,records)
+            }
+        }
+    }
+    private fun stageResumeRecords(request: Int,page: Int,account: String?,records: List<String>) {
+        var item=0
+        fun next() {
+            if(!operationCurrent(request,page))return
+            if(item==records.size){evaluateAssessment(request,page,true,account);return}
+            val row=JSONObject.quote(records[item++])
+            web.evaluateJavascript("""
+                (()=>{try {
+                  const cache=window.__smartEmisResumeInput?.id===$request?window.__smartEmisResumeInput:
+                    (window.__smartEmisResumeInput={id:$request,records:[]});
+                  cache.records.push(JSON.parse($row));
+                  return 1;
+                }catch(_){return 0;}})()
+            """.trimIndent()) { raw ->
+                if(!operationCurrent(request,page))return@evaluateJavascript
+                if(raw!="1"){
+                    web.evaluateJavascript("delete window.__smartEmisResumeInput",null)
+                    finishExport("تعذّرت قراءة تقدّم السحب المحفوظ. جرّب البدء من جديد.")
+                } else next()
+            }
+        }
+        exportEvent("resume-load",records.size)
+        next()
+    }
+    private fun evaluateAssessment(request: Int, page: Int, batch: Boolean, account: String?) {
+        val injected = runCatching {
+            val template = assets.open("mark.xlsx").use { Base64.encodeToString(it.readBytes(), Base64.NO_WRAP) }
+            asset("jszip.min.js") + "\n" + asset("android-excel.js") + "\n" + asset("marks-current.js") + "\n" +
+            (if (batch) asset("marks-batch.js") + "\n" else "") +
+            """
+            (() => {
+              const requested = $request;
+              const recovery=window.__smartEmisResumeInput?.id===requested?window.__smartEmisResumeInput.records:[];
+              delete window.__smartEmisResumeInput;
+              const events=[];
+              const trace=(code,done,total)=>{
+                if(typeof code!=='string'||!/^[a-zA-Z0-9_:-]{1,48}$/.test(code))return;
+                if(events.length>=64)events.shift();
+                events.push({code,done:Number.isInteger(done)?done:null,total:Number.isInteger(total)?total:null});
+              };
+              window.__smartEmisAndroidExport = {id:requested,state:"working",events,stage:"script-ready"};
+              const publish = (result) => {
+                if(window.__smartEmisAndroidExport?.id===requested)
+                  window.__smartEmisAndroidExport={id:requested,...result,events};
+              };
+              (async () => {
+                try {
+                  trace("script-ready");
+                  const read=window.__smartEmisReadCurrentAssessment;
+                  const col=window.SmartEmisExcel.assessmentColumn;
+                  const cancelled=()=>window.__smartEmisAndroidExport?.id!==requested;
+                  let data;
+                  let checkpointSequence=0;
+                  const checkpoint={
+                    records:recovery,
+                    save:record=>{
+                      const run=window.__smartEmisAndroidExport;
+                      if(cancelled())return Promise.resolve(false);
+                      const content=JSON.stringify(record);
+                      if(content.length>180000)return Promise.resolve(false);
+                      return new Promise(resolve=>{
+                        run.checkpoint={seq:++checkpointSequence,content};
+                        run.checkpointComplete=resolve;
+                      });
+                    }
+                  };
+                  if($batch) data=await window.SmartEmisBatch.collectAll(col,cancelled,(done,total,books,title,overall)=>{
+                    if(!cancelled()){
+                      const run=window.__smartEmisAndroidExport;
+                      run.done=done;run.total=total;run.books=books;run.title=title;
+                      if(overall && Number.isFinite(overall.percent)){
+                        run.percent=Math.min(96,Math.max(run.percent||0,Math.floor(overall.percent)));
+                        run.sections=overall.sections;
+                        run.assessments=overall.assessments;
+                      }
+                    }
+                  },(code,done,total)=>{
+                    if(!cancelled()){
+                      trace(code,done,total);
+                      const run=window.__smartEmisAndroidExport;
+                      run.stage=code;
+                      if(/^WAIT_(GRADES|SECTIONS|SUBJECTS|ASSESSMENTS)$/.test(code)){delete run.done;delete run.total;}
+
+                    }
+                  },checkpoint);
+                  else {
+                    const first=read(col);
+                    if(first.error)throw Error(first.error);
+                    await new Promise(resolve=>setTimeout(resolve,400));
+                    data=read(col);
+                    if(data.error||JSON.stringify(first)!==JSON.stringify(data))
+                      throw Error("تغيّر جدول التقييم أثناء القراءة. انتظر استقراره وأعد المحاولة.");
+                  }
+                  if(cancelled())return;
+                  trace("excel-build",data.books.length);
+                  window.__smartEmisAndroidExport.stage="excel-build";
+                  if($batch)window.__smartEmisAndroidExport.percent=97;
+                  const template=Uint8Array.from(atob("$template"),c=>c.charCodeAt(0));
+                  const output=await window.SmartEmisExcel.exportMasterWorkbook(data,template);
+                  if(!$batch&&JSON.stringify(read(col))!==JSON.stringify(data))
+                    throw Error("تغيّر التقييم أثناء إنشاء الملف. أعد المحاولة.");
+                  trace("excel-ready");
+                  publish({state:"ready",filename:output.filename,base64:output.base64,skipped:data.emptyBooks||0});
+                } catch(e) {
+                    trace("run-stopped");
+                    const rowsBlocked=e?.code==='EXPORT_ROWS_UNAVAILABLE';
+                    publish({state:"error",rowsBlocked,message:String(e.message||e).slice(0,220)});
+                  }
+              })();
+              return 1;
+            })();
+            """.trimIndent()
+        }.getOrElse { if(batch)exportEvent("asset-load-failed"); finishExport("تعذّر تحميل قالب Excel."); return }
+        web.evaluateJavascript(injected) { started ->
+            if(!operationCurrent(request,page))return@evaluateJavascript
+            if(started!="1"){
+                if(batch)exportEvent("script-start-failed")
+                exportGeneration++
+                finishExport("تعذّر بدء السحب. افتح سجل السحب من الأدوات.")
+            }
+        }
+        val began=SystemClock.elapsedRealtime()
+        var lastAdvance=began
+        var lastProgress=""
+        var overallPercent=0
+        var wholeSections=0
+        var wholeAssessments=0
+        fun poll() {
+            if (request != exportGeneration || page != pageGeneration || !isEmis(web.url) || isDestroyed) return
+            if (exportServiceStarted && ExportForegroundService.timedOut) {
+                if(batch)exportEvent("background-timeout")
+                exportGeneration++
+                web.evaluateJavascript("if(window.__smartEmisAndroidExport?.id===$request) delete window.__smartEmisAndroidExport;",null)
+                finishExport("أوقف أندرويد عملية السحب في الخلفية. افتح التطبيق وأعد المحاولة.")
+                return
+            }
+            // Read and delete the result atomically; no student records are stored in WebView storage.
+            web.evaluateJavascript("""
+                (()=>{const r=window.__smartEmisAndroidExport;
+                  if(r?.id!==$request) return null;
+                  const events=r.events?.splice(0)||[];
+                  if(r.state==='working') return JSON.stringify({state:r.state,done:r.done,total:r.total,books:r.books,title:r.title,stage:r.stage,percent:r.percent,sections:r.sections,assessments:r.assessments,events,checkpoint:r.checkpoint});
+                  if(r.state==='ready') return JSON.stringify({state:r.state,filename:r.filename,length:r.base64.length,skipped:r.skipped,events});
+                  delete window.__smartEmisAndroidExport;
+                  return JSON.stringify({...r,events});
+                })()
+            """.trimIndent()) { raw ->
+                if (request != exportGeneration || page != pageGeneration || !isEmis(web.url) || isDestroyed) return@evaluateJavascript
+                val data = runCatching { JSONObject(JSONTokener(raw).nextValue() as String) }.getOrNull()
+                if(batch){
+                    val events=data?.optJSONArray("events")
+                    for(i in 0 until (events?.length()?:0)){
+                        val e=events?.optJSONObject(i)?:continue
+                        exportEvent(e.optString("code"),if(e.isNull("done"))null else e.optInt("done"),if(e.isNull("total"))null else e.optInt("total"))
+                        lastAdvance=SystemClock.elapsedRealtime()
+                    }
+                }
+                when (data?.optString("state")) {
+                    "error" -> {
+                        val message=if(data.optBoolean("rowsBlocked"))
+                            "ما تأكّد تحميل جدول التقييم من EMIS بعد إعادة المحاولة."
+                            else data.optString("message","تعذّر التصدير.")
+                        val resume = batch && hasExportCheckpoint()
+                        if(resume) exportEvent("EXPORT_CAN_RESUME")
+                        finishExport(message + if(resume) "\nالمواد المكتملة محفوظة. اضغط «استئناف سحب الدفتر»." else "")
+                    }
+                    "ready" -> {
+                        exportEmptyBooks=data.optInt("skipped")
+                        val filename=data.optString("filename","دفتر العلامات.xlsx")
+                        val name=if(batch) filename else "تقييم - $filename"
+                        val length=data.optInt("length")
+                        if(length in 1..outputB64Limit) {
+                            if(batch)showBatchProgress("جارٍ نقل دفتر العلامات للحفظ…",99,100)
+                            readWorkbookChunks(request,page,length,name,account)
+                        }
+                        else {
+                            web.evaluateJavascript("delete window.__smartEmisAndroidExport",null)
+                            finishExport("حجم ملف Excel أكبر من سعة التصدير.")
+                        }
+                    }
+                    else -> {
+                        val now=SystemClock.elapsedRealtime()
+                        val cp=data?.optJSONObject("checkpoint")
+                        if(cp!=null && account!=null) {
+                            val seq=cp.optInt("seq")
+                            val content=cp.optString("content")
+                            licenseExecutor.execute {
+                                val stored=runCatching { exportCheckpoints.write(account,content) }.isSuccess
+                                runOnUiThread {
+                                    if(!operationCurrent(request,page))return@runOnUiThread
+                                    web.evaluateJavascript("""
+                                        (()=>{const r=window.__smartEmisAndroidExport;
+                                          if(r?.id===$request&&r.checkpoint?.seq===$seq){
+                                            const resolve=r.checkpointComplete;
+                                            delete r.checkpoint;delete r.checkpointComplete;
+                                            resolve?.($stored);
+                                          } return 1;})()
+                                    """.trimIndent()) { _ -> nativeExportHandler.postDelayed({poll()},350) }
+                                }
+                            }
+                            return@evaluateJavascript
+                        }
+                        if(batch && data!=null){
+                            val total=data.optInt("total")
+                            val done=data.optInt("done")
+                            val books=data.optInt("books")
+                            val title=data.optString("title").take(100)
+                            overallPercent=maxOf(overallPercent,data.optInt("percent").coerceIn(0,97))
+                            wholeSections=maxOf(wholeSections,data.optInt("sections").coerceIn(0,9999))
+                            wholeAssessments=maxOf(wholeAssessments,data.optInt("assessments").coerceIn(0,99999))
+                            val key="$title/$books/$done/$total/$overallPercent/$wholeSections/$wholeAssessments"
+                            if(key!=lastProgress){lastProgress=key;lastAdvance=now}
+                            val stage=when(data.optString("stage")){
+                                "WAIT_GRADES","LIST_GRADES","CHOOSE_GRADE","WAIT_SECTIONS" -> "جارٍ تجهيز الصفوف والشُعب…"
+                                "CHOOSE_SECTION","WAIT_SUBJECTS","CHOOSE_SUBJECT","WAIT_ASSESSMENTS" -> "جارٍ تجهيز المواد والتقييمات…"
+                                "excel-build" -> "جارٍ تجهيز ملف Excel…"
+                                else -> title.ifBlank { "جارٍ سحب دفتر العلامات…" }
+                            }
+                            val totals="$wholeSections شُعب مكتملة · $wholeAssessments تقييم تم فحصه"
+                            showBatchProgress("$totals\n$stage",overallPercent,100)
+                        }
+                        nativeExportHandler.postDelayed({poll()},if(activityResumed)375 else 1000)
+                    }
+                }
+            }
+        }
+        // Independent of WebView callbacks: Chromium may stop invoking callbacks while locked.
+        fun watchdog(){
+            if(!operationCurrent(request,page))return
+            val now=SystemClock.elapsedRealtime()
+            val visible=activityResumed && getSystemService(android.os.PowerManager::class.java).isInteractive
+            val stall=now-maxOf(lastAdvance,lastExportResume)
+            if(now-began>(if(batch)1800000L else 120000L) || (visible && stall>(if(batch)135000L else 35000L))){
+                if(batch)exportEvent("timeout")
+                exportGeneration++
+                web.evaluateJavascript("if(window.__smartEmisAndroidExport?.id===$request) delete window.__smartEmisAndroidExport;",null)
+                finishExport(if(batch) "توقّف السحب. افتح «سحب دفتر العلامات» للاستئناف إذا وُجد تقدّم محفوظ." else "تعذّر تجهيز الملف؛ أعد المحاولة.")
+            }else if(collectingBatch || (exportBusy && pendingWorkbook==null)){
+                nativeExportHandler.postDelayed({watchdog()},5000)
+            }
+        }
+        nativeExportHandler.postDelayed({poll()},375)
+        nativeExportHandler.postDelayed({watchdog()},5000)
+    }
+
+    private fun readWorkbookChunks(request: Int,page: Int,length: Int,name: String,checkpointAccount: String?) {
+        val encoded=StringBuilder(length)
+        fun next() {
+            if(!operationCurrent(request,page))return
+            val from=encoded.length
+            if(from==length){
+                web.evaluateJavascript("if(window.__smartEmisAndroidExport?.id===$request) delete window.__smartEmisAndroidExport;",null)
+                val bytes=runCatching { Base64.decode(encoded.toString(),Base64.DEFAULT) }.getOrNull()
+                if(bytes==null||bytes.size<4||bytes[0]!=80.toByte()||bytes[1]!=75.toByte()){
+                    finishExport("ملف Excel غير صالح.")
+                    return
+                }
+                collectingBatch=false
+                val account=teacherEmail ?: run { finishExport("تعذّر التأكد من حساب الدفتر."); return }
+                val workbook=PendingExportStore.Workbook(name,savingBatch,exportEmptyBooks,bytes)
+                val app=applicationContext
+                val leftBeforeStore=!activityResumed
+                licenseExecutor.execute {
+                    val stored=runCatching { pendingExports.save(workbook,account) }.isSuccess
+                    if (stored) {
+                        if(checkpointAccount!=null) runCatching { exportCheckpoints.clear(checkpointAccount) }
+                        ExportForegroundService.notifyReady(app)
+                    }
+                    runOnUiThread {
+                        if(isDestroyed || isFinishing || request!=exportGeneration) return@runOnUiThread
+                        endExportService()
+                        holdScreenForBatchExport(false)
+                        if(!stored) { finishExport("تعذّر تجهيز ملف Excel للحفظ."); return@runOnUiThread }
+                        if(workbook.isBatch) exportEvent("ready")
+                        if(leftBeforeStore || !activityResumed) {
+                            finishExport(if(activityResumed) "ملف Excel جاهز للحفظ." else null)
+                            return@runOnUiThread
+                        }
+                        pendingWorkbook=bytes
+                        pendingWorkbookName=name
+                        if(savingBatch)showBatchProgress("دفتر العلامات جاهز للحفظ · 100%",100,100)
+                        else if (::batchStatusRow.isInitialized) batchStatusRow.visibility=View.GONE
+                        maybeOpenWorkbookPicker()
+                    }
+                }
+                return
+            }
+            val end=minOf(from+32768,length)
+            web.evaluateJavascript("""
+                 (()=>{const r=window.__smartEmisAndroidExport;
+                   return r?.id===$request&&r.state==='ready'&&r.base64.length===$length?r.base64.slice($from,$end):null;})()
+            """.trimIndent()){raw->
+                if(!operationCurrent(request,page))return@evaluateJavascript
+                val part=runCatching { JSONTokener(raw).nextValue() as String }.getOrNull()
+                if(part==null||part.length!=end-from){
+                    web.evaluateJavascript("if(window.__smartEmisAndroidExport?.id===$request) delete window.__smartEmisAndroidExport;",null)
+                    finishExport("تعذّر نقل ملف Excel إلى الهاتف.")
+                }else{
+                    encoded.append(part)
+                    next()
+                }
+            }
+        }
+        next()
+    }
+    @Deprecated("Android document picker callback")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode,resultCode,data)
+        if(requestCode == openWorkbookRequest) {
+            val session = pickingImport ?: return
+            pickingImport = null
+            if (!operationCurrent(session.first, session.second)) return
+            val uri = data?.data
+            if (resultCode != RESULT_OK || uri == null) finishExport()
+            else readImportFile(uri, session.first, session.second)
+            return
+        }
+        if(requestCode != saveWorkbookRequest) return
+        savePickerOpen=false
+        pendingWorkbookName=null
+        val bytes=pendingWorkbook
+        val output=data?.data
+        if(resultCode != RESULT_OK || output==null || bytes==null) { if(savingBatch)exportEvent("save-cancelled"); finishExport(); return }
+        pendingWorkbook=null
+        val all = savingBatch
+        val empty = exportEmptyBooks
+        licenseExecutor.execute {
+            val ok=runCatching { contentResolver.openOutputStream(output,"w")?.use { it.write(bytes) } != null }.getOrDefault(false)
+            if(ok){
+                pendingExports.delete()
+                ExportForegroundService.clearReady(applicationContext)
+            }
+            runOnUiThread { if(all)exportEvent(if(ok)"saved" else "save-failed"); finishExport(if(ok) (if(all) "تم حفظ دفتر العلامات."+if(empty>0) " مواد بدون بيانات: $empty." else "" else "تم حفظ تقييم واحد بصيغة Excel.") else "تعذّر حفظ الملف.") }
+        }
+    }
+    private fun chooseWorkbook() {
+        if (!activeLicense || exportBusy || !isEmis(web.url)) return
+        if (!onMarksPage()) {
+            importNavigating = true
+            markPageHint("جارٍ فتح صفحة العلامات لاختيار دفتر Excel…")
+            return
+        }
+        wholeImport = true
+        exportBusy = true
+        updateExportButton()
+        pickingImport = (++exportGeneration) to pageGeneration
+        exportEvent("IMPORT_PICKER_OPEN")
+        runCatching {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(xlsxMime, "application/octet-stream"))
+            }, openWorkbookRequest)
+        }.onFailure { finishExport("تعذّر فتح ملفات الهاتف.") }
+    }
+
+    private fun readImportFile(uri: Uri, request: Int, page: Int) {
+        val email = teacherEmail ?: run { finishExport("تعذّر التحقق من الاشتراك."); return }
+        exportEvent("IMPORT_FILE_OPEN")
+        showImport("جارٍ فتح ملف Excel…")
+        licenseExecutor.execute {
+            val stage = runCatching {
+                if (LicenseClient.status(email) != "active") error("تعذّر تأكيد الاشتراك. حدّث الصفحة وحاول مرة ثانية.")
+                require(uri.scheme == "content") { "اختَر ملف Excel من ملفات الهاتف." }
+                val bytes = contentResolver.openInputStream(uri)?.use { input ->
+                    val out=ByteArrayOutputStream()
+                    val buffer=ByteArray(8192)
+                    while(true) {
+                        val n=input.read(buffer)
+                        if(n<0) break
+                        if(out.size()+n>importLimitBytes) error("حجم ملف Excel أكبر من الحد المسموح (8 ميغابايت).")
+                        out.write(buffer,0,n)
+                    }
+                    out.toByteArray()
+                } ?: error("تعذّرت قراءة الملف.")
+                require(bytes.size>=4 && bytes[0]==80.toByte() && bytes[1]==75.toByte() &&
+                        bytes[2]==3.toByte() && bytes[3]==4.toByte()) { "اختَر ملف Smart EMIS بصيغة XLSX." }
+                Base64.encodeToString(bytes, Base64.NO_WRAP)
+            }
+            runOnUiThread {
+                if (!operationCurrent(request,page)) return@runOnUiThread
+                stage.fold({
+                    importLicenseVerifiedAt = SystemClock.elapsedRealtime()
+                    prepareImport(it,request,page)
+                }, { e ->
+                    exportEvent("IMPORT_FILE_FAILED")
+                    val text=e.message.orEmpty()
+                    finishExport(if(text.firstOrNull() in 'ء'..'ي') text else "تعذّرت قراءة ملف Excel.")
+                })
+            }
+        }
+    }
+
+    private fun cancelImport(request: Int, page: Int, message: String? = null) {
+        if (!operationCurrent(request,page)) return
+        web.evaluateJavascript("if(window.__smartEmisImportSession?.id===$request) delete window.__smartEmisImportSession;",null)
+        exportGeneration++
+        finishExport(message)
+    }
+
+    private fun prepareImport(base64: String, request: Int, page: Int) {
+        showImport("جارٍ فحص ملف Excel…")
+        val init=runCatching {
+            listOf("jszip.min.js","android-excel.js","marks-current.js","marks-import.js","marks-batch.js").joinToString("\n"){asset(it)} +
+                 "\n;window.__smartEmisImportSession={id:$request,parts:[],state:'loading',events:[]}; true;"
+        }.getOrElse { cancelImport(request,page,"تعذّر بدء قراءة ملف Excel."); return }
+        fun feed(offset: Int) {
+            if (!operationCurrent(request,page)) return
+            if (offset >= base64.length) {
+                web.evaluateJavascript("""
+                    (()=>{const tx=window.__smartEmisImportSession;if(!tx||tx.id!==$request)return false;
+                        (async()=>{ try {
+                            const encoded=tx.parts.join(''); delete tx.parts;
+                            const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+                            const stop=()=>window.__smartEmisImportSession!==tx;
+                            const trace=(code,done,total)=>{
+                              if(stop()||typeof code!=='string'||!/^[a-zA-Z0-9_:-]{1,48}$/.test(code))return;
+                              if(tx.events.length>=50)tx.events.shift();
+                              tx.events.push({code,done:Number.isInteger(done)?done:null,total:Number.isInteger(total)?total:null});
+                            };
+                            const column=window.SmartEmisExcel.assessmentColumn;
+                            const staged=await window.SmartEmisImport.prepareAll(bytes,column,stop,undefined,trace);
+                            if(stop())return;
+                            if(!Number.isInteger(staged.count)||staged.count<1)throw Error("لا توجد علامات صالحة للتعبئة.");
+                            tx.count=staged.count;tx.plan=staged;tx.assessments=staged.assessments;
+                            tx.summary=String(staged.summary||"").slice(0,500);tx.state='ready';
+                        } catch(e) {if(window.__smartEmisImportSession===tx){tx.state='error';tx.error=String(e.message||e).slice(0,220);delete tx.parts;} }})();
+                        return true; })()
+                """.trimIndent()) { ok ->
+                    if (!operationCurrent(request,page)) return@evaluateJavascript
+                    if(ok=="true") {
+                        importCommand = true
+                        pollImport(request,page,0)
+                    } else cancelImport(request,page,"توقّف فتح الملف.")
+                }
+                return
+            }
+            val end=minOf(offset+32768,base64.length)
+            val chunk=base64.substring(offset,end)
+            web.evaluateJavascript("""
+                (()=>{const tx=window.__smartEmisImportSession;
+                     if(tx?.id!==$request||tx.state!=='loading')return false;
+                     tx.parts.push("$chunk");return true;})()
+            """.trimIndent()) { ok ->
+                if (!operationCurrent(request,page)) return@evaluateJavascript
+                if(ok=="true") feed(end) else cancelImport(request,page,"توقّف فتح الملف.")
+            }
+        }
+        web.evaluateJavascript(init) { ok ->
+            if (!operationCurrent(request,page)) return@evaluateJavascript
+            if(ok=="true") feed(0) else cancelImport(request,page,"تعذّر تحميل أداة الاستيراد.")
+        }
+    }
+
+    private fun importEvents(data: JSONObject?) {
+        val events=data?.optJSONArray("events") ?: return
+        for (i in 0 until events.length()) {
+            val event=events.optJSONObject(i) ?: continue
+            val code=event.optString("code")
+            if(code.matches(Regex("[a-zA-Z0-9_:-]{1,40}"))) {
+                exportEvent(if(code.startsWith("IMPORT_"))code else "IMPORT_$code",
+                    if(event.isNull("done"))null else event.optInt("done"),
+                    if(event.isNull("total"))null else event.optInt("total"))
+            }
+        }
+    }
+
+    private fun pollImport(request: Int, page: Int, attempt: Int) {
+        if (!operationCurrent(request,page)) return
+        web.evaluateJavascript("""
+           (()=>{const tx=window.__smartEmisImportSession;
+               if(tx?.id!==$request)return null;
+               return JSON.stringify({state:tx.state,summary:tx.summary,count:tx.count,error:tx.error,assessments:tx.assessments,
+                    events:tx.events.splice(0)});})()
+        """.trimIndent()) { raw ->
+            if (!operationCurrent(request,page)) return@evaluateJavascript
+            val result=runCatching { JSONObject(JSONTokener(raw).nextValue() as String) }.getOrNull()
+            importEvents(result)
+            when(result?.optString("state")) {
+                "error" -> {
+                    exportEvent("IMPORT_PREFLIGHT_FAILED")
+                    cancelImport(request,page,result.optString("error","تعذّرت قراءة الملف."))
+                }
+                "ready" -> reviewWholeImport(request,page,result)
+                else -> if(attempt < 220) nativeExportHandler.postDelayed({pollImport(request,page,attempt+1)},350)
+                    else cancelImport(request,page,"انتهت مهلة قراءة الملف.")
+            }
+        }
+    }
+
+    private fun buildImportRow() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        layoutDirection = View.LAYOUT_DIRECTION_RTL
+        setPadding(dp(12), dp(4), dp(12), dp(7))
+        setBackgroundColor(Color.rgb(237,248,245))
+        visibility = View.GONE
+
+        val header = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        importLabel = TextView(this@MainActivity).apply {
+            textSize = 13f
+            setTextColor(ink)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        header.addView(importLabel, LinearLayout.LayoutParams(0,-2,1f))
+        importStop = Button(this@MainActivity).apply {
+            text = "إيقاف"; textSize = 12f
+            setOnClickListener { askCancelWholeImport() }
+        }
+        header.addView(importStop)
+        addView(header,LinearLayout.LayoutParams(-1,-2))
+        importProgress = ProgressBar(this@MainActivity,null,android.R.attr.progressBarStyleHorizontal).apply {
+            progressTintList=ColorStateList.valueOf(Color.rgb(28,126,112))
+            indeterminateTintList=progressTintList
+            progressBackgroundTintList=ColorStateList.valueOf(Color.rgb(207,228,220))
+            importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        addView(importProgress,LinearLayout.LayoutParams(-1,dp(5)))
+    }
+
+    private fun showImport(label: String, done: Int=importProcessedCount, total: Int=importPlanCount, running: Boolean=true) {
+        importRow.visibility = View.VISIBLE
+        importStop.visibility = if(running) View.VISIBLE else View.GONE
+        val hasTotal = total > 0
+        val completed = if(hasTotal) done.coerceIn(0,total) else 0
+        importProgress.isIndeterminate = !hasTotal
+        if(hasTotal){
+            importProgress.max=total
+            importProgress.progress=completed
+        }
+        val count = if(hasTotal) "\nالتقييمات المعالَجة: $completed من $total" else ""
+        val text = label+count
+        if(importLabel.text.toString()!=text) importLabel.text=text
+    }
+
+    private fun showImportCompletion(total: Int) {
+        showImport("اكتملت معالجة دفتر العلامات.",total,total,running=false)
+        val completedGeneration=exportGeneration
+        nativeExportHandler.postDelayed({
+            if(!isDestroyed && !exportBusy && completedGeneration==exportGeneration)
+                importRow.visibility=View.GONE
+        },2500)
+    }
+
+    private fun askCancelWholeImport() {
+        if (!wholeImport || !exportBusy) return
+        val request = exportGeneration
+        val page = pageGeneration
+        if(!importApproved) {
+            exportEvent("IMPORT_CANCELLED")
+            cancelImport(request,page,"أُلغي فتح الدفتر.")
+            return
+        }
+        // Stop dispatching immediately. A save already sent to EMIS cannot be reversed here.
+        exportEvent("IMPORT_CANCELLED",importProcessedCount,importPlanCount)
+        saveImportReport("أوقفتَ رفع الدفتر. أي حفظ سبق إرساله إلى EMIS لا يُلغى.")
+        cancelImport(request,page,"توقّف الرفع. راجع سجل السحب والرفع.")
+    }
+
+    private fun reviewWholeImport(request: Int, page: Int, result: JSONObject) {
+        importCommand = false
+        importPlanCount = result.optInt("assessments")
+        if (importPlanCount < 1 || result.optInt("count") < 1) {
+            cancelImport(request, page, "ما في علامات للتعبئة في هذا الدفتر.")
+            return
+        }
+        showImport("اكتمل فحص ملف Excel.")
+        val markCells=result.optInt("count")
+        val summary="يتضمّن الملف $markCells خانة علامات ضمن $importPlanCount تقييمًا."
+        val warning="عند الضغط على «ابدأ الحفظ»، سيحفظ التطبيق التقييمات تلقائيًا في نظام EMIS. " +
+            "ستحلّ العلامات المطابقة في ملف Excel محلّ العلامات الموجودة، ولن تُحذف أي علامة بسبب ترك خانتها فارغة."
+        AlertDialog.Builder(this)
+            .setTitle("حفظ العلامات في EMIS")
+            .setMessage(summary+"\n\n"+warning)
+            .setPositiveButton("ابدأ الحفظ") { _, _ ->
+                if(!operationCurrent(request,page) || !activityResumed) return@setPositiveButton
+                importApproved = true
+                holdScreenForImport(true)
+                importStartedAt = SystemClock.elapsedRealtime()
+                watchUploadLifetime(request,page)
+                exportEvent("IMPORT_START",0,importPlanCount)
+                protectExportRenderer()
+                beginExportService(upload=true)
+                runWholeImportStep(request,page)
+            }
+            .setNegativeButton("إلغاء") { _, _ -> cancelImport(request,page) }
+            .setOnCancelListener { cancelImport(request,page) }
+            .show()
+    }
+
+    private fun watchUploadLifetime(request:Int,page:Int) {
+        nativeExportHandler.postDelayed({
+            if(operationCurrent(request,page) && importApproved) {
+                if(SystemClock.elapsedRealtime()-importStartedAt >= 30*60*1000L ||
+                    (exportServiceStarted && ExportForegroundService.timedOut)) {
+                    haltImport(request,page,"انتهت مهلة رفع الدفتر.",importCommand)
+                } else watchUploadLifetime(request,page)
+            }
+        },1500)
+    }
+
+    private fun runWholeImportStep(request: Int,page: Int) {
+        if (!operationCurrent(request,page)||!wholeImport||!exportBusy||!importApproved||importCommand) return
+        if (SystemClock.elapsedRealtime()-importStartedAt > 30*60*1000L ||
+            (exportServiceStarted && ExportForegroundService.timedOut)) {
+            haltImport(request,page,"انتهت مهلة رفع الدفتر.",false)
+            return
+        }
+        if (!activityResumed && !exportServiceStarted) {
+            showImport("توقّف الرفع مؤقتًا. بكمل لما ترجع للتطبيق.")
+            return
+        }
+        val email = teacherEmail ?: run { haltImport(request,page,"تعذّر تأكيد حساب EMIS.",false); return }
+        importCommand = true
+        showImport("جارٍ رفع التقييم ${importProcessedCount+1} من $importPlanCount…")
+        val verifiedAt = importLicenseVerifiedAt
+        val cached = activeLicense && verifiedAt > 0 && SystemClock.elapsedRealtime()-verifiedAt < 120_000L
+        licenseExecutor.execute {
+            val active = cached || runCatching { LicenseClient.status(email) == "active" }.getOrDefault(false)
+            runOnUiThread {
+                if (!operationCurrent(request,page) || teacherEmail != email || !importApproved) return@runOnUiThread
+                if (!cached) importLicenseVerifiedAt = if (active) SystemClock.elapsedRealtime() else 0L
+                if (!active) { haltImport(request,page,"تعذّر تأكيد الاشتراك قبل التقييم التالي.",false); return@runOnUiThread }
+                if (!activityResumed && !exportServiceStarted) {
+                    importCommand=false
+                    showImport("توقّف الرفع مؤقتًا. بكمل لما ترجع للتطبيق.")
+                    return@runOnUiThread
+                }
+                web.evaluateJavascript("""
+                    (()=>{const tx=window.__smartEmisImportSession;
+                        if(tx?.id!==$request||tx.state!=='ready'||!tx.plan)return false;
+                        tx.state='step'; delete tx.step;
+                        (async()=>{try {
+                            const result=await tx.plan.stageNext();
+                            if(window.__smartEmisImportSession===tx){ tx.step=result; tx.state='step-ready'; }
+                        } catch(e){if(window.__smartEmisImportSession===tx){
+                            tx.step={error:String(e.message||e).slice(0,240)};
+                            tx.state='step-ready';
+                        }}})();
+                        return true;
+                    })()
+                """.trimIndent()) { started ->
+                    if (!operationCurrent(request,page)) return@evaluateJavascript
+                    if (started == "true") pollWholeImportStep(request,page,0)
+                    else haltImport(request,page,"توقّفت جلسة الرفع قبل التقييم التالي.",false)
+                }
+            }
+        }
+    }
+
+    private fun haltImport(request: Int,page: Int,reason: String,uncertain: Boolean,partial: JSONObject?=null) {
+        exportEvent(if(uncertain) "IMPORT_SAVE_UNCONFIRMED" else "IMPORT_STOPPED",importProcessedCount,importPlanCount)
+        val current = partial?.optString("context")?.take(125).orEmpty()
+        val detail = reason.take(250) + (if(current.isNotBlank()) "\nالتقييم: $current" else "") +
+            (if(uncertain) "\nراجع التقييم الحالي في EMIS؛ ربما وصل طلب حفظه. التطبيق ما أعاد الإرسال وما رفع التقييمات التالية." else "")
+        saveImportReport(detail,partial)
+        cancelImport(request,page,"توقّف الرفع. راجع الأدوات ← سجل السحب والرفع.")
+        if(activityResumed) showWorkLog()
+    }
+
+    private fun pollWholeImportStep(request: Int, page: Int, attempt: Int) {
+        if (!operationCurrent(request,page)) return
+        web.evaluateJavascript("""
+            (()=>{const tx=window.__smartEmisImportSession;
+                if(tx?.id!==$request||!tx.events)return null;
+                const events=tx.events.splice(0);
+                if(tx.state!=='step-ready')return JSON.stringify({events});
+                const result=tx.step; delete tx.step; tx.state='ready';
+                return JSON.stringify({result,events});
+            })()
+        """.trimIndent()) { raw ->
+            if (!operationCurrent(request,page)) return@evaluateJavascript
+            val envelope=runCatching { JSONObject(JSONTokener(raw).nextValue() as String) }.getOrNull()
+            importEvents(envelope)
+            val result=envelope?.optJSONObject("result")
+            if (result == null) {
+                if (attempt < 420) nativeExportHandler.postDelayed({pollWholeImportStep(request,page,attempt+1)},500)
+                else haltImport(request,page,"انتهت مهلة التحقق من التقييم الحالي.",true)
+                return@evaluateJavascript
+            }
+            importCommand = false
+            if (result.has("error")) {
+                val submitted = result.optBoolean("submitted")
+                // The web controller marks only failed table opens before any edit/click as retryable.
+                if(result.optBoolean("retry") && !submitted && !result.optBoolean("fatal") &&
+                    result.optInt("done",-1)==importProcessedCount && importReadRetries<1) {
+                    importReadRetries++
+                    exportEvent("IMPORT_PRE_SAVE_RETRY",importProcessedCount+1,importPlanCount)
+                    showImport("جارٍ إعادة فتح نفس التقييم قبل الحفظ…")
+                    nativeExportHandler.postDelayed({runWholeImportStep(request,page)},650)
+                }else haltImport(request,page,result.optString("error"),submitted,result)
+                return@evaluateJavascript
+            }
+            val complete = result.optBoolean("complete")
+            val processed = result.optInt("done",-1)
+            val alreadySaved = result.optBoolean("alreadySaved")
+            val skippedStep = result.optBoolean("skippedStep")
+            val autoVerified = result.optBoolean("autoVerified") && result.optBoolean("verified")
+            val verified = result.optInt("verifiedCount",-1)
+            val outcomeCount=listOf(alreadySaved,skippedStep,autoVerified).count{it}
+            if(outcomeCount!=1 || processed!=importProcessedCount+1 || processed>importPlanCount ||
+                verified != importVerifiedCount+(if(skippedStep)0 else 1) ||
+                result.optInt("total")!=importPlanCount || complete!=(processed==importPlanCount)) {
+                haltImport(request,page,"رجعت نتيجة غير مؤكدة من التقييم الحالي.",true,result)
+                return@evaluateJavascript
+            }
+            importProcessedCount=processed
+            importReadRetries=0
+            importVerifiedCount=verified
+            importLastResult=result
+            exportEvent(if(skippedStep) "IMPORT_SKIPPED" else if(alreadySaved) "IMPORT_ALREADY_SAVED" else "IMPORT_VERIFIED",processed,importPlanCount)
+            if(complete) {
+                exportEvent("IMPORT_COMPLETE",verified,importPlanCount)
+                saveImportReport("انتهى رفع الدفتر.",result)
+                val total=importPlanCount
+                cancelImport(request,page,"انتهى رفع الدفتر. التفاصيل في سجل السحب والرفع.")
+                if(activityResumed) {
+                    showImportCompletion(total)
+                    showWorkLog()
+                }
+            } else {
+                showImport("جارٍ الانتقال إلى التقييم التالي…")
+                nativeExportHandler.postDelayed({runWholeImportStep(request,page)},200)
+            }
+        }
+    }
+
+    private fun saveImportReport(status:String,result:JSONObject?=importLastResult) {
+        val report=buildString {
+            append(status).append("\nتقييمات تحقّق التطبيق من علاماتها: ").append(importVerifiedCount).append(" من ").append(importPlanCount).append(".")
+            val skipped=result?.optInt("skipped") ?: 0
+            val skippedMarks=result?.optInt("skippedMarks") ?: 0
+            if(skipped>0)append("\nتقييمات تم تجاوزها بالكامل: ").append(skipped).append(".")
+            if(skippedMarks>0)append("\nخانات علامات متجاوزة: ").append(skippedMarks).append(" (قد يتكرر الطالب بين التقييمات).")
+            val rows=result?.optJSONArray("report")
+            for(i in 0 until minOf(rows?.length() ?: 0,80)){
+                val row=rows?.optJSONObject(i) ?: continue
+                append("\n\n").append(row.optString("context").take(135)).append(": ").append(row.optString("reason").take(120))
+                val count=row.optInt("count")
+                if(count>0)append(" (").append(count).append(")")
+            }
+            if((rows?.length() ?: 0)>80||(result?.optInt("reportOmitted") ?: 0)>0)append("\n\nالعدد بالأعلى يشمل جميع الحالات، حتى لو اختُصرت التفاصيل.")
+        }.take(9000)
+        reportKey()?.let { diagnosticPrefs.edit().putString(it,report).apply() }
+        refreshWorkLog()
+    }
+
     private val licenseExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var licenseGeneration = 0
-    private fun resetLicense(message: String = "لم يتم التحقق من الاشتراك") {
+    private fun resetLicense(message: String = "غير متحقق") {
         licenseGeneration++
-        license.text = message
+        exportGeneration++
+        teacherEmail = null
+        refreshWorkLog()
+        activeLicense = false
+        finishExport()
+        showLicense(message)
     }
     private fun checkLicense(email: String, page: Int) {
         val requestId = ++licenseGeneration
-        license.text = "جارٍ التحقق من الاشتراك…"
+        showLicense("جارٍ التحقق…")
         licenseExecutor.execute {
             val status = runCatching { LicenseClient.status(email) }.getOrDefault("error")
             runOnUiThread {
                 if (isFinishing || isDestroyed || page != pageGeneration || requestId != licenseGeneration || !isEmis(web.url)) return@runOnUiThread
-                license.text = when (status) {
+                teacherEmail = email
+                refreshWorkLog()
+                activeLicense = status == "active"
+                updateExportButton()
+                showLicense(when (status) {
                     "active" -> "الاشتراك فعّال ✓"
-                    "pending" -> "طلب الاشتراك قيد المراجعة"
-                    "scheduled" -> "الاشتراك مجدول — لم يبدأ بعد"
-                    "expired" -> "انتهت صلاحية الاشتراك"
-                    "unlicensed" -> "لا يوجد اشتراك فعّال"
-                    else -> "تعذر التحقق من الاشتراك؛ اضغط تحديث الهوية للمحاولة مجددًا."
+                    "pending" -> "قيد المراجعة"
+                    "scheduled" -> "اشتراك مجدول"
+                    "expired" -> "الاشتراك منتهٍ"
+                    "unlicensed" -> "بدون اشتراك"
+                    else -> "تعذّر التحقق"
+                }, activeLicense)
+                if(importNavigating && onMarksPage()) {
+                    importNavigating = false
+                    if (activeLicense && activityResumed) chooseWorkbook()
+                    else Toast.makeText(this, "افتح أدوات رفع العلامات بعد التحقق من الاشتراك.", Toast.LENGTH_LONG).show()
+                }
+                if(startBatchAfterNavigation&&onMarksPage()){
+                    startBatchAfterNavigation=false
+                    if(activeLicense)startAssessmentExport(true)
+                    else {exportEvent("license-not-active");finishExport("تعذّر تأكيد الاشتراك قبل سحب الدفتر.")}
                 }
             }
         }
@@ -62,12 +1275,20 @@ class MainActivity : Activity() {
                 if (generation != pageGeneration || !isEmis(web.url)) return@evaluateJavascript
                 val data = runCatching { JSONObject(JSONTokener(raw).nextValue() as String) }.getOrNull()
                 if (data != null && data.optString("state") != "pending") {
-                    val name = data.optString("name")
+                    val name = data.optString("name").takeUnless { it.contains('@') }.orEmpty()
                     val email = data.optString("email")
-                    identity.text = if (email.isNotBlank()) "أهلًا بك${if (name.isNotBlank()) "، $name" else ""}\n$email" else "${if (name.isNotBlank()) "أهلًا بك، $name\n" else ""}تعذر قراءة البريد؛ افتح حسابك في EMIS ثم اضغط تحديث الهوية."
+                    identity.text = name.ifBlank { if (email.isNotBlank()) "حساب المعلم" else "سجّل الدخول إلى EMIS" }
                     if (email.isNotBlank()) checkLicense(email, generation)
+                    else {
+                        showLicense("غير متحقق")
+                        if(startBatchAfterNavigation){startBatchAfterNavigation=false;exportEvent("identity-unavailable");finishExport("تعذّر قراءة الحساب من EMIS.")}
+                    }
                 } else if (attempt < 24) web.postDelayed({ poll(attempt + 1) }, 500)
-                else identity.text = "تعذر قراءة الهوية؛ جرّب تحديث الهوية."
+                else {
+                    identity.text = "تعذّر قراءة الحساب"
+                    showLicense("غير متحقق")
+                    if(startBatchAfterNavigation){startBatchAfterNavigation=false;exportEvent("identity-timeout");finishExport("تعذّر قراءة الحساب من EMIS.")}
+                }
             }
         }
         web.postDelayed({ poll(0) }, 400)
@@ -82,36 +1303,179 @@ class MainActivity : Activity() {
             else v.setPadding(insets.systemWindowInsetLeft, insets.systemWindowInsetTop, insets.systemWindowInsetRight, insets.systemWindowInsetBottom)
             insets
         }
-        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = android.view.Gravity.CENTER_VERTICAL; setBackgroundColor(Color.rgb(22,59,105)); setPadding(dp(10),dp(6),dp(10),dp(6)) }
-        header.addView(ImageView(this).apply { setImageResource(R.drawable.emis_logo); contentDescription = "Smart EMIS Pro" }, LinearLayout.LayoutParams(dp(40),dp(40)))
-        header.addView(TextView(this).apply { text = "Smart EMIS Pro • 0.3.0"; textSize = 18f; setTextColor(Color.WHITE); setPadding(dp(8),0,0,0) }, LinearLayout.LayoutParams(0,-2,1f))
-        val toggle = Button(this).apply { text = "الأدوات" }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setBackgroundColor(Color.rgb(249,251,251))
+            setPadding(dp(12), dp(2), dp(8), dp(2))
+        }
+        header.addView(ImageView(this).apply {
+            setImageResource(R.drawable.emis_logo)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(dp(24), dp(24)))
+        identity = TextView(this).apply {
+            text = "سجّل الدخول إلى EMIS"
+            textSize = 14f
+            setTextColor(ink)
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPaddingRelative(dp(7),0,dp(6),0)
+        }
+        header.addView(identity, LinearLayout.LayoutParams(0, -2, 1f))
+        license = TextView(this).apply {
+            textSize = 12f
+            gravity = Gravity.CENTER
+            maxLines = 1
+            maxWidth = dp(113)
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }
+        header.addView(license)
+        showLicense("غير متحقق")
+        val toggle = TextView(this).apply {
+            text = "الأدوات"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(tealText)
+            setTypeface(null, Typeface.BOLD)
+            minHeight = dp(44)
+            setPadding(dp(8),0,dp(4),0)
+            isFocusable = true
+            val attr = android.util.TypedValue()
+            if (theme.resolveAttribute(android.R.attr.selectableItemBackground, attr, true)) setBackgroundResource(attr.resourceId)
+        }
         header.addView(toggle)
         root.addView(header)
-        val tools = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(8),0,dp(8),0) }
-        identity = TextView(this).apply { text = "سجّل الدخول إلى EMIS"; textSize = 15f; setTextIsSelectable(true) }
-        tools.addView(identity)
-        license = TextView(this).apply { text = "لم يتم التحقق من الاشتراك"; textSize = 15f; setPadding(0, dp(6), 0, dp(6)) }
-        tools.addView(license)
-        val refresh = Button(this).apply { text = "تحديث الهوية والاشتراك"; setOnClickListener { readIdentity() } }
-        tools.addView(refresh)
-        val reload = Button(this).apply { text = "إعادة تحميل EMIS" }
-        tools.addView(reload)
-        tools.addView(Button(this).apply { text = "سحب دفتر العلامات — قريبًا"; isEnabled = false })
+        root.addView(View(this).apply { setBackgroundColor(Color.rgb(226,234,235)) }, LinearLayout.LayoutParams(-1, dp(1)))
+        val tools = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(8),0,dp(8),dp(2))
+        }
+        refreshButton = Button(this).apply { text = "تحديث الصفحة والاشتراك"; setOnClickListener { reloadCurrentPage() } }
+        tools.addView(refreshButton)
+        savePendingButton = Button(this).apply {
+            text = "حفظ ملف Excel الجاهز"
+            visibility = View.GONE
+            setOnClickListener {
+                if(pendingExports.exists()) showPendingWorkbookChoices()
+                else if(hasExportCheckpoint()) askBatchExport()
+                else updateExportButton()
+            }
+        }
+        root.addView(savePendingButton)
+        batchButton = Button(this).apply { text = "سحب دفتر العلامات"; isEnabled = false; setOnClickListener { askBatchExport() } }
+        tools.addView(batchButton)
+        importButton = Button(this).apply {
+            text = "رفع دفتر العلامات من Excel"
+            isEnabled = false
+            setOnClickListener { tools.visibility=View.GONE; chooseWorkbook() }
+        }
+        tools.addView(importButton)
+        tools.addView(Button(this).apply { text="سجل السحب والرفع"; setOnClickListener { showWorkLog() } })
         root.addView(tools)
-        toggle.setOnClickListener { tools.visibility = if (tools.visibility == View.VISIBLE) View.GONE else View.VISIBLE; if (tools.visibility == View.VISIBLE) readIdentity() }
+        batchStatusRow = LinearLayout(this).apply {
+            orientation=LinearLayout.VERTICAL
+            layoutDirection=View.LAYOUT_DIRECTION_RTL
+            setPadding(dp(12),0,dp(12),dp(6))
+            setBackgroundColor(Color.rgb(237,248,245))
+            visibility=View.GONE
+        }
+        val progressHeading=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
+        batchStatus = TextView(this).apply { textSize=12f; setTextColor(tealText); maxLines=2; ellipsize=TextUtils.TruncateAt.END }
+        progressHeading.addView(batchStatus,LinearLayout.LayoutParams(0,-2,1f))
+        batchCancel=TextView(this).apply {
+            text="إلغاء"; textSize=12f; setTextColor(tealText); gravity=Gravity.CENTER; minHeight=dp(44)
+            setPadding(dp(10),0,dp(6),0); isFocusable=true; setOnClickListener { cancelBatch() }
+        }
+        progressHeading.addView(batchCancel)
+        batchStatusRow.addView(progressHeading)
+        batchProgress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply {
+            progressTintList=ColorStateList.valueOf(Color.rgb(42,157,143))
+            indeterminateTintList=progressTintList
+            progressBackgroundTintList=ColorStateList.valueOf(Color.rgb(211,232,224))
+        }
+        batchStatusRow.addView(batchProgress,LinearLayout.LayoutParams(-1,dp(4)))
+        root.addView(batchStatusRow)
+        // showImport() must point to the same row attached here before the file picker can return.
+        importRow = buildImportRow()
+        root.addView(importRow)
+        toggle.setOnClickListener { tools.visibility = if (tools.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
         web = WebView(this)
+        web.webChromeClient = object: android.webkit.WebChromeClient() {
+            override fun onJsConfirm(view: WebView, url: String, message: String, result: android.webkit.JsResult): Boolean {
+                if(!wholeImport || !importApproved) return super.onJsConfirm(view,url,message,result)
+                // Do not accept unrecognized browser prompts on a teacher's behalf.
+                result.cancel()
+                if(operationCurrent(exportGeneration,pageGeneration)){
+                    exportEvent("IMPORT_UNSUPPORTED_CONFIRM")
+                    haltImport(exportGeneration,pageGeneration,"ظهر تأكيد من EMIS ما أمكن التحقق منه.",importCommand)
+                }
+                return true
+            }
+        }
         web.settings.apply { javaScriptEnabled = true; domStorageEnabled = true; allowFileAccess = false; allowContentAccess = false; mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW }
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)
         web.webViewClient = object : WebViewClient() {
+            override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                if (collectingBatch || startBatchAfterNavigation) exportEvent("webview-renderer-stopped")
+                if(wholeImport && importApproved) {
+                    exportEvent("IMPORT_WEBVIEW_STOPPED",importProcessedCount,importPlanCount)
+                    saveImportReport("أوقف أندرويد صفحة EMIS. راجع آخر تقييم في EMIS قبل إعادة اختيار الملف.")
+                }
+                startBatchAfterNavigation=false
+                finishExport("أوقف أندرويد صفحة EMIS. أعد فتحها وحاول مرة أخرى.")
+                (view.parent as? ViewGroup)?.removeView(view)
+                view.destroy()
+                recreate()
+                return true
+            }
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                navigationEpoch++
                 pageGeneration++
+                if(collectingBatch)exportEvent("page-navigated")
+                if(wholeImport && exportBusy) {
+                    exportEvent("IMPORT_PAGE_CHANGED",importProcessedCount,importPlanCount)
+                    if(importApproved)saveImportReport("تغيّرت صفحة EMIS. توقّف الرفع؛ راجع آخر تقييم في EMIS قبل إعادة اختيار الملف.")
+                    Toast.makeText(this@MainActivity,"تغيّرت صفحة EMIS. توقف الرفع؛ التفاصيل في السجل.",Toast.LENGTH_LONG).show()
+                }
+                if(importNavigating && url?.let { Uri.parse(it).path?.trimEnd('/')?.equals(marksPath,true) } != true) importNavigating=false
                 resetLicense()
+                if(startBatchAfterNavigation)showBatchProgress("جارٍ فتح صفحة العلامات…")
                 identity.text = "جارٍ تحميل الصفحة…"
             }
             override fun onPageFinished(view: WebView, url: String?) {
-                if (isEmis(url)) { if (tools.visibility == View.VISIBLE) readIdentity() else identity.text = "اضغط تحديث الهوية" } else identity.text = "سجّل الدخول إلى EMIS"
+                if (url != view.url || isDestroyed || finishedNavigation==navigationEpoch) return
+                finishedNavigation=navigationEpoch
+                reloading = false
+                updateExportButton()
+                if (isEmis(url)) {
+                    identity.text = "جارٍ قراءة الحساب…"
+                    if (onMarksPage()) runCatching {
+                        view.evaluateJavascript(asset("marks-current.js")+"\n"+asset("marks-import.js"),null)
+                    }
+                    readIdentity()
+                    if(startBatchAfterNavigation){
+                        exportEvent(if(onMarksPage())"marks-open" else "waiting-marks")
+                        showBatchProgress("جارٍ قراءة حساب EMIS…")
+                    }
+                } else {
+                    if(startBatchAfterNavigation)exportEvent("sign-in-page")
+                    identity.text = "سجّل الدخول إلى EMIS"
+                }
+            }
+            override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                if (!request.isForMainFrame || isDestroyed) return
+                reloading = false
+                if(startBatchAfterNavigation){
+                    exportEvent("marks-page-error");startBatchAfterNavigation=false
+                }
+                identity.text = "تعذّر تحميل الصفحة"
+                resetLicense("غير متحقق")
             }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
@@ -123,12 +1487,42 @@ class MainActivity : Activity() {
             }
         }
         root.addView(web, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        reload.setOnClickListener { web.reload() }
+        addPullToRefresh()
         setContentView(root)
         if (savedInstanceState == null || web.restoreState(savedInstanceState) == null) web.loadUrl(home)
     }
-    override fun onDestroy() { pageGeneration++; licenseGeneration++; licenseExecutor.shutdownNow(); super.onDestroy() }
-    override fun onPause() { CookieManager.getInstance().flush(); super.onPause() }
-    override fun onSaveInstanceState(outState: Bundle) { web.saveState(outState); super.onSaveInstanceState(outState) }
-    @Deprecated("Deprecated in Java") override fun onBackPressed() { if (web.canGoBack()) web.goBack() else super.onBackPressed() }
+    override fun onDestroy() {
+        workLogDialog?.dismiss()
+        pageGeneration++; licenseGeneration++; exportGeneration++
+        pendingWorkbook=null
+        holdScreenForBatchExport(false)
+        holdScreenForImport(false)
+        nativeExportHandler.removeCallbacksAndMessages(null)
+        restoreExportRenderer()
+        endExportService()
+        // Allow an already-complete workbook write to finish, even if Activity is recreated.
+        licenseExecutor.shutdown()
+        super.onDestroy()
+    }
+    override fun onPostResume() {
+        super.onPostResume()
+        activityResumed=true
+        updateExportScreenPolicy()
+        lastExportResume=SystemClock.elapsedRealtime()
+        if(wholeImport && importApproved && !importCommand) runWholeImportStep(exportGeneration,pageGeneration)
+        if (!exportBusy) updateExportButton()
+    }
+    override fun onPause() {
+        activityResumed=false
+        updateExportScreenPolicy()
+        // Intentionally do not pause WebView JavaScript timers during a user-initiated export.
+        CookieManager.getInstance().flush()
+        super.onPause()
+    }
+    override fun onSaveInstanceState(outState: Bundle) { runCatching { web.saveState(outState) }; super.onSaveInstanceState(outState) }
+    @Deprecated("Deprecated in Java") override fun onBackPressed() {
+        if(collectingBatch||startBatchAfterNavigation) cancelBatch()
+        else if(wholeImport && exportBusy) askCancelWholeImport()
+        else if(web.canGoBack()) web.goBack() else super.onBackPressed()
+    }
 }
