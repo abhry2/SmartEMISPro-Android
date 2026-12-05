@@ -40,6 +40,74 @@ import org.json.JSONObject
 import org.json.JSONTokener
 
 class MainActivity : Activity() {
+    private var attPending:String?=null
+    private var attOwner:String?=null
+    private var attBytes:ByteArray?=null
+    private var attToken=0
+    private fun attNote(s:String){AlertDialog.Builder(this).setMessage(s).setPositiveButton("حسنًا",null).show()}
+    private fun attMenu(){
+        if(!activeLicense||exportBusy||!isEmis(web.url)||teacherEmail.isNullOrBlank()){attNote("تحقق من الاشتراك وانتظر انتهاء العملية الحالية");return}
+        attOwner=teacherEmail
+        val box=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(40,10,40,10)}
+        val now=java.time.LocalDate.now()
+        val year=if(now.monthValue>=8)now.year else now.year-1
+        val start=android.widget.EditText(this).apply{setText("$year-08-23");hint="من"}
+        val end=android.widget.EditText(this).apply{setText(minOf(now,java.time.LocalDate.of(year+1,1,4)).toString());hint="إلى"}
+        box.addView(TextView(this).apply{text="افتح شاشة الغياب واختر الشعبة أولاً. عدّل العمود F فقط. 0 حاضر، 1 مبرر، 2 غير مبرر. ارفع تعديلات يوم واحد في كل مرة."})
+        box.addView(start);box.addView(end)
+        box.addView(Button(this).apply{text="اليوم";setOnClickListener{start.setText(now.toString());end.setText(now.toString())}})
+        box.addView(Button(this).apply{text="الشهر الحالي";setOnClickListener{start.setText(now.withDayOfMonth(1).toString());end.setText(now.toString())}})
+        AlertDialog.Builder(this).setTitle("غياب الشعبة الحالية").setView(box)
+        .setPositiveButton("سحب Excel"){_,_->attRun("pull",start.text.toString(),end.text.toString())}
+        .setNeutralButton("رفع Excel"){_,_->startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";addCategory(Intent.CATEGORY_OPENABLE)},8701)}
+        .setNegativeButton("رجوع",null).show()
+    }
+    private fun attRun(mode:String,a:String,b:String=""){
+        if(!activeLicense||exportBusy||teacherEmail!=attOwner||!isEmis(web.url)){attNote("تعذر تأكيد الحساب");return}
+        val token=++attToken
+        val page=pageGeneration
+        val label=TextView(this).apply{setPadding(40,40,40,40);text="جارٍ قراءة الغياب…"}
+        val dialog=AlertDialog.Builder(this).setView(label).setCancelable(false).create()
+        dialog.show()
+        fun valid()=token==attToken&&page==pageGeneration&&activeLicense&&teacherEmail==attOwner&&isEmis(web.url)&&!isDestroyed
+        fun poll(n:Int){
+            if(!valid()||n>3600){dialog.dismiss();if(page==pageGeneration&&!isDestroyed)attNote("توقف التنفيذ. راجع السجل قبل إعادة المحاولة.");return}
+            web.evaluateJavascript("window.attMobile||null"){raw->
+                if(!valid()){dialog.dismiss();return@evaluateJavascript}
+                val obj=runCatching{JSONObject(raw)}.getOrNull()
+                val msg=obj?.optString("msg").orEmpty()
+                when(obj?.optString("status")){
+                    "busy"->{label.text=msg;web.postDelayed({poll(n+1)},500)}
+                    "save"->{
+                        dialog.dismiss()
+                        web.evaluateJavascript("window.attOutput"){s->
+                            if(valid()&&s.startsWith("\"")){
+                                attBytes=Base64.decode(s.trim('"'),Base64.DEFAULT)
+                                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";putExtra(Intent.EXTRA_TITLE,"Attendance-$a-$b.xlsx")},8702)
+                            }else attNote("تعذر نقل الملف")
+                        }
+                    }
+                    "review"->{
+                        dialog.dismiss()
+                        AlertDialog.Builder(this).setTitle("تأكيد حفظ الغياب في EMIS").setMessage(msg)
+                        .setNegativeButton("إلغاء",null).setPositiveButton("حفظ"){_,_->
+                            if(valid()){
+                                attPending=obj!!.getJSONArray("changes").toString()
+                                dialog.show()
+                                web.evaluateJavascript("void window.attCommit()",null)
+                                web.postDelayed({poll(3550)},500)
+                            }
+                        }.show()
+                    }
+                    "done"->{dialog.dismiss();attNote("تم التحقق من الحالات المحفوظة في EMIS")}
+                    else->{dialog.dismiss();attPending=null;attNote(msg.ifBlank{"تعذّر تشغيل الغياب. افتح شاشة الغياب وتأكد من الشعبة."})}
+                }
+            }
+        }
+        val js=asset("jszip.min.js")+"\n;"+asset("attendance-mobile.js")+"\n;void window.attMobile.start("+JSONObject.quote(mode)+","+JSONObject.quote(a)+","+JSONObject.quote(b)+")"
+        web.evaluateJavascript(js){poll(0)}
+    }
+
     private lateinit var web: WebView
     private lateinit var identity: TextView
     private var pageGeneration = 0
@@ -73,7 +141,7 @@ class MainActivity : Activity() {
             .lineSequence().filter { it.isNotBlank() }.toList().takeLast(180))
     }
     private val diagnosticClock=SimpleDateFormat("HH:mm:ss", Locale.ROOT)
-    private val versionLabel = "0.5.11"
+    private val versionLabel = "0.5.13"
     private var logLinesView:TextView? = null
     private var logReportView:TextView? = null
     private var workLogDialog:AlertDialog? = null
@@ -777,6 +845,25 @@ class MainActivity : Activity() {
     @Deprecated("Android document picker callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
+        if(requestCode==8701||requestCode==8702){
+            val target=data?.data
+            val bytes=attBytes
+            attBytes=null
+            if(resultCode!=RESULT_OK||target==null)return
+            runCatching{
+                if(requestCode==8701){
+                    val stream=contentResolver.openInputStream(target)?:error("file")
+                    val input=stream.use{it.readBytes()}
+                    require(input.size in 1..4000000)
+                    attRun("upload",Base64.encodeToString(input,Base64.NO_WRAP))
+                }else{
+                    val out=contentResolver.openOutputStream(target)?:error("file")
+                    out.use{it.write(requireNotNull(bytes))}
+                    attNote("تم حفظ دفتر الغياب")
+                }
+            }.onFailure{attNote("تعذر فتح الملف أو حفظه")}
+            return
+        }
         if(requestCode == openWorkbookRequest) {
             val session = pickingImport ?: return
             pickingImport = null
@@ -1239,6 +1326,11 @@ class MainActivity : Activity() {
                 teacherEmail = email
                 refreshWorkLog()
                 activeLicense = status == "active"
+                if(activeLicense && attPending!=null && attOwner==teacherEmail){
+                    val verify=attPending.orEmpty()
+                    attPending=null
+                    web.postDelayed({attRun("verify",verify)},1200)
+                }
                 updateExportButton()
                 showLicense(when (status) {
                     "active" -> "الاشتراك فعّال ✓"
@@ -1375,6 +1467,7 @@ class MainActivity : Activity() {
             setOnClickListener { tools.visibility=View.GONE; chooseWorkbook() }
         }
         tools.addView(importButton)
+        tools.addView(Button(this).apply{text="سحب ورفع الغياب";setOnClickListener{tools.visibility=View.GONE;attMenu()}})
         tools.addView(Button(this).apply { text="سجل السحب والرفع"; setOnClickListener { showWorkLog() } })
         root.addView(tools)
         batchStatusRow = LinearLayout(this).apply {
