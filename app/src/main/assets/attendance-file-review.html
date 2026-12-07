@@ -1,0 +1,24 @@
+<!doctype html><html dir="rtl" lang="ar"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<p id="status">جارٍ مطابقة الملف مع كشف الغياب…</p><p id="reason"></p><ol id="changes"></ol>
+<script>
+/* LIBRARIES */
+(async()=>{
+ const bytes=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+ const status=document.getElementById('status');
+ try{
+   const snapshot=JSON.parse(new TextDecoder().decode(bytes('SNAPSHOT_BASE64')));
+   const changes=await AttendanceWorkbook.preview(bytes('FILE_BASE64'),snapshot.books,snapshot);
+   if(!changes.length){status.textContent='اكتملت المقارنة. لا توجد تغييرات قابلة للحفظ.';return;}
+   window.approvedAttendancePlan={binding:snapshot.currentScopeBinding||snapshot.binding,changes};
+   const labels=['حاضر','غياب مبرر','غياب غير مبرر'];
+   status.textContent='التغييرات المطابقة: '+changes.length;
+   document.getElementById('reason').textContent='الفراغ لا يغيّر الحالة. تُحفظ التغييرات المعروضة فقط بعد التأكيد.';
+   const list=document.getElementById('changes');
+   for(const row of changes){
+     const li=document.createElement('li');
+     li.textContent=[row.date,row.grade,row.section,row.studentId,labels[row.before]+' ← '+labels[row.after]].join(' · ');
+     list.append(li);
+   }
+ }catch(error){status.textContent=error.message==='ربط الحساب والمدرسة غير مطابق'?'يلزم سحب دفتر جديد من الحساب والمدرسة الحاليين.':error.message==='هوية المعلم لا تطابق الملف'?'أُوقف الرفع: اسم المعلم داخل الدفتر لا يطابق المعلم في الجلسة الحالية. لم يُحفظ أي تغيير.':'رُفض الملف: تعذرت مطابقة هوية الدفتر أو الكشف أو أحد إدخالاته. لم يُحفظ أي تغيير.';}
+})();
+</script></html>

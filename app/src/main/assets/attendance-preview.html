@@ -1,0 +1,129 @@
+<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<style>body{font:18px sans-serif;padding:12px;color:#264653}select,input{font:inherit}label,output{display:block;margin:.8em 0}</style>
+<p>بيانات وهمية للصف السابع، الفصل الأول. غيّر الشعبة أو التاريخ لعرض الملخص.</p>
+<label>الشعبة <select id="section"><option>أ</option><option>ب</option></select></label>
+<label>التاريخ <input id="day" type="date" value="2027-01-04"></label>
+<output id="summary" aria-live="polite"></output>
+<hr><label>نطاق دفتر الاختبار <select id="scope"><option value="day">يوم</option><option value="month">شهر التاريخ المحدد</option><option selected value="semester1">من بداية الفصل حتى التاريخ المحدد</option></select></label>
+<label>بداية الفصل <input type="date" id="start" value="2026-08-23"></label>
+<button id="make">إنشاء دفتر اختباري ومعاينة قراءته محليًا</button>
+<label><input type="checkbox" id="both" checked> ضم الشعبتين أ وب</label>
+<button id="export" disabled>حفظ XLSX على الجهاز</button>
+<button id="import" disabled>اختيار دفتر معدّل</button>
+<button id="apply" disabled>تأكيد كل التغييرات على منصة التدريب فقط</button>
+<pre id="details"></pre><p id="report" aria-live="polite"></p>
+<script>
+/* ATTENDANCE_READER */
+const section = document.getElementById('section');
+const day = document.getElementById('day');
+const summary = document.getElementById('summary');
+const selection = () => ({grade:'7', section:section.value, period:'1', date:day.value});
+let generation = 0;
+function refresh() {
+  const request = ++generation;
+  const captured = selection();
+  summary.textContent = 'بانتظار جدول الشعبة والتاريخ المحددين…';
+  if (!captured.date) return;
+  // The fixture delivers the context and table together, like a confirmed reply.
+  setTimeout(() => {
+    if (generation !== request) return;
+    const reasons = captured.section === 'أ' ? [1,2,2] : [1,3];
+    if (Number(captured.date.slice(-2)) % 2 === 0) reasons.push(3);
+    const table = document.createElement('table');
+    for (const [i, reason] of reasons.entries()) {
+      const row = table.insertRow();
+      row.insertCell().innerHTML = '<a href="https://emis.unrwa.org/Student/Home/StudentProfile/'+(100+i)+'">طالب وهمي</a>';
+      row.insertCell().innerHTML = '<select class="ArrayReason"><option value="'+reason+'">حالة وهمية</option></select>';
+    }
+    try {
+      const counts = [0,0,0];
+      for (const student of readAttendanceRows(selection(), captured, table)) counts[student.code]++;
+      summary.textContent = 'شعبة '+captured.section+' · '+captured.date+' — حاضر '+counts[0]+'، غياب مبرر '+counts[1]+'، غياب غير مبرر '+counts[2];
+    } catch {
+      summary.textContent = 'تعذّر تأكيد جدول الغياب.';
+    }
+  }, captured.section === 'أ' ? 900 : 350);
+}
+section.onchange = day.oninput = refresh;
+refresh();
+const report = document.getElementById('report');
+let rangeGeneration = 0;
+let workbook, training, bytesToSave, plan;
+const byId = id => document.getElementById(id);
+function clearPlan(){
+  plan=null;
+  byId('details').textContent='';
+  byId('apply').disabled=true;
+}
+function invalidate(){
+  clearPlan();
+  workbook=training=bytesToSave=null;
+  byId('export').disabled=byId('import').disabled=true;
+}
+function encode(bytes){
+  let binary='';
+  for(let i=0;i<bytes.length;i+=16384) binary+=String.fromCharCode(...bytes.subarray(i,i+16384));
+  return btoa(binary);
+}
+byId('export').onclick=()=>{if(bytesToSave) TrainingFiles.save(encode(bytesToSave));};
+byId('import').onclick=()=>{clearPlan(); TrainingFiles.open();};
+async function importTraining(encoded){
+  const version=++rangeGeneration;
+  clearPlan();
+  try {
+    const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+    const changes=await AttendanceWorkbook.preview(bytes,workbook);
+    if(version!==rangeGeneration)return;
+    plan=changes;
+    const labels=['حاضر','غياب مبرر','غياب غير مبرر'];
+    byId('details').textContent=plan.map(r=>[r.grade,r.section,r.date,r.studentId,labels[r.before]+' ← '+labels[r.after]].join(' · ')).join('\n');
+    report.textContent='عدد التغييرات: '+plan.length;
+    byId('apply').disabled=!plan.length;
+  } catch(e){ if(version===rangeGeneration)report.textContent=e.message; }
+}
+byId('apply').onclick=()=>{
+  if(!plan?.length)return;
+  try {const count=training.apply(plan,true);clearPlan();report.textContent='تأكدت إعادة قراءة مجموعات التدريب: '+count;}
+  catch(e){clearPlan();report.textContent=e.message;}
+};
+for (const control of document.querySelectorAll('input,select')) {
+  for (const event of ['input','change']) control.addEventListener(event, () => {
+    rangeGeneration++; invalidate();
+    report.textContent = '';
+  });
+}
+document.getElementById('make').onclick = async () => {
+  invalidate();
+  const generation = ++rangeGeneration;
+  byId('make').disabled=true;
+  report.textContent = 'جارٍ تجهيز الدفتر…';
+  try {
+    const mode = document.getElementById('scope').value;
+    const chosen = mode === 'semester1' ? document.getElementById('start').value :
+      mode === 'month' ? day.value.slice(0,7) : day.value;
+    const days = AttendanceWorkbook.dates(mode,chosen,day.value);
+    const scope={academicYear:'2026-2027',period:'1',grade:'7'};
+    const snapshots=await collectAttendanceMonths(days,byId('both').checked?['أ','ب']:[section.value],
+      ()=>attendanceTrainingPage(scope),(done,total)=>{
+        if(generation!==rangeGeneration)throw Error('تغيّر النطاق');
+        report.textContent='قراءة مجموعات اليوم والشعبة: '+done+' / '+total;
+      });
+    const books = AttendanceWorkbook.group(snapshots);
+    const session=trainingSession(books,()=>JSON.parse(TrainingFiles.state()),state=>{
+      if(!TrainingFiles.record(JSON.stringify(state))) throw Error('تعذر حفظ تقدم الاختبار');
+    });
+    for(const snapshot of snapshots) for(const row of snapshot.rows)
+      row.code=session.read({...snapshot.requested,...row});
+    const currentBooks=AttendanceWorkbook.group(snapshots);
+    const template = Uint8Array.from(atob('ATTENDANCE_TEMPLATE_BASE64'),c=>c.charCodeAt(0));
+    const {bytes} = await SmartEmisAttendanceExcel.exportAttendanceWorkbook({books:currentBooks,scope:mode},template);
+    const changes = await AttendanceWorkbook.preview(bytes,currentBooks);
+    if(generation!==rangeGeneration)return;
+    workbook=currentBooks;training=session;bytesToSave=bytes;
+    byId('export').disabled=byId('import').disabled=false;
+    report.textContent = 'الأيام: '+days.length+'، الأوراق الشهرية: '+books.length+'، التغييرات بعد إعادة قراءة الدفتر: '+changes.length;
+  } catch (error) {
+    if (generation === rangeGeneration) report.textContent = error.message;
+  } finally { byId('make').disabled=false; }
+};
+</script></html>
