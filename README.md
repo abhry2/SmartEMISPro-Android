@@ -1,2 +1,16 @@
-# Smart EMIS Pro Android — 0.1.0
-Private test prototype: opens https://emis.unrwa.org/ in an Android WebView. No licensing, grade extraction, payment or Excel export implemented. No Cloudflare changes. External navigation is blocked until authentication requirements are verified. Android 10+; target/compile 36. GitHub Actions builds a debug APK; no store publishing. Upload source files including .github/workflows/build-apk.yml to main, then open Actions. Download the artifact from a successful run and unzip to obtain app-debug.apk.
+# Smart EMIS Pro Android 0.4.0 — تجربة تصدير أولية
+
+هذه حزمة مصدر كاملة بمسارات GitHub الصحيحة، وليست ملف APK. لا تغيّر تطبيق 0.3.0 قبل نجاح تجربة هذه النسخة. راجع الفروق على فرع تطوير بدل استبدال main مباشرة.
+
+## نطاق النسخة
+
+- تحقق الاشتراك الأصلي بقي كما هو. يُعاد التحقق قبل استخراج العلامات.
+- بعد تسجيل الدخول في EMIS، افتح الأدوات واختر «حفظ التقييم المفتوح Excel (تجريبي)».
+- اختر صفًا وشعبة ومادة وتقييمًا في صفحة EMIS وانتظر الجدول ثم اضغط الزر مرة ثانية.
+- يحفظ التقييم الظاهر فقط في قالب Excel الأصلي. لا يمر على بقية التقييمات أو الشعب ولا يكتب أي شيء في EMIS. لا يمثل هذا تصدير دفتر كامل.
+- يعطي خطأ بدل إنشاء ملف ناقص عند تجاوز 50 طالبًا أو إذا كانت ترويسة الدرجة العليا غير صالحة.
+- لا يُرسل ملف الطالب أو العلامات لأي خادم من التطبيق. يبقى ملف Excel على الجهاز في المكان الذي تختاره. لا تشارك الأسماء أو صور العلامات عند الإبلاغ عن مشكلة.
+
+## البناء والاختبار
+
+يوجد Workflow للبناء على GitHub Actions. الناتج المتوقع هو app-debug.apk. عند الاختبار اختر تقييمًا واحدًا معروفًا وتحقق من عدد الصفوف والحد الأعلى وعلامتين دون إرسال بيانات الطلبة. جُرّب محرك القراءة وقالب Excel محليًا ببيانات وهمية، لكن APK لم يُبنَ أو يُختبر على هاتف بعد لهذه النسخة.
