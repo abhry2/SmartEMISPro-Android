@@ -40,74 +40,6 @@ import org.json.JSONObject
 import org.json.JSONTokener
 
 class MainActivity : Activity() {
-    private var attPending:String?=null
-    private var attOwner:String?=null
-    private var attBytes:ByteArray?=null
-    private var attToken=0
-    private fun attNote(s:String){AlertDialog.Builder(this).setMessage(s).setPositiveButton("حسنًا",null).show()}
-    private fun attMenu(){
-        if(!activeLicense||exportBusy||!isEmis(web.url)||teacherEmail.isNullOrBlank()){attNote("تحقق من الاشتراك وانتظر انتهاء العملية الحالية");return}
-        attOwner=teacherEmail
-        val box=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(40,10,40,10)}
-        val now=java.time.LocalDate.now()
-        val year=if(now.monthValue>=8)now.year else now.year-1
-        val start=android.widget.EditText(this).apply{setText("$year-08-23");hint="من"}
-        val end=android.widget.EditText(this).apply{setText(minOf(now,java.time.LocalDate.of(year+1,1,4)).toString());hint="إلى"}
-        box.addView(TextView(this).apply{text="افتح شاشة الغياب واختر الشعبة أولاً. عدّل العمود F فقط. 0 حاضر، 1 مبرر، 2 غير مبرر. ارفع تعديلات يوم واحد في كل مرة."})
-        box.addView(start);box.addView(end)
-        box.addView(Button(this).apply{text="اليوم";setOnClickListener{start.setText(now.toString());end.setText(now.toString())}})
-        box.addView(Button(this).apply{text="الشهر الحالي";setOnClickListener{start.setText(now.withDayOfMonth(1).toString());end.setText(now.toString())}})
-        AlertDialog.Builder(this).setTitle("غياب الشعبة الحالية").setView(box)
-        .setPositiveButton("سحب Excel"){_,_->attRun("pull",start.text.toString(),end.text.toString())}
-        .setNeutralButton("رفع Excel"){_,_->startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";addCategory(Intent.CATEGORY_OPENABLE)},8701)}
-        .setNegativeButton("رجوع",null).show()
-    }
-    private fun attRun(mode:String,a:String,b:String=""){
-        if(!activeLicense||exportBusy||teacherEmail!=attOwner||!isEmis(web.url)){attNote("تعذر تأكيد الحساب");return}
-        val token=++attToken
-        val page=pageGeneration
-        val label=TextView(this).apply{setPadding(40,40,40,40);text="جارٍ قراءة الغياب…"}
-        val dialog=AlertDialog.Builder(this).setView(label).setCancelable(false).create()
-        dialog.show()
-        fun valid()=token==attToken&&page==pageGeneration&&activeLicense&&teacherEmail==attOwner&&isEmis(web.url)&&!isDestroyed
-        fun poll(n:Int){
-            if(!valid()||n>3600){dialog.dismiss();if(page==pageGeneration&&!isDestroyed)attNote("توقف التنفيذ. راجع السجل قبل إعادة المحاولة.");return}
-            web.evaluateJavascript("window.attMobile||null"){raw->
-                if(!valid()){dialog.dismiss();return@evaluateJavascript}
-                val obj=runCatching{JSONObject(raw)}.getOrNull()
-                val msg=obj?.optString("msg").orEmpty()
-                when(obj?.optString("status")){
-                    "busy"->{label.text=msg;web.postDelayed({poll(n+1)},500)}
-                    "save"->{
-                        dialog.dismiss()
-                        web.evaluateJavascript("window.attOutput"){s->
-                            if(valid()&&s.startsWith("\"")){
-                                attBytes=Base64.decode(s.trim('"'),Base64.DEFAULT)
-                                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";putExtra(Intent.EXTRA_TITLE,"Attendance-$a-$b.xlsx")},8702)
-                            }else attNote("تعذر نقل الملف")
-                        }
-                    }
-                    "review"->{
-                        dialog.dismiss()
-                        AlertDialog.Builder(this).setTitle("تأكيد حفظ الغياب في EMIS").setMessage(msg)
-                        .setNegativeButton("إلغاء",null).setPositiveButton("حفظ"){_,_->
-                            if(valid()){
-                                attPending=obj!!.getJSONArray("changes").toString()
-                                dialog.show()
-                                web.evaluateJavascript("void window.attCommit()",null)
-                                web.postDelayed({poll(3550)},500)
-                            }
-                        }.show()
-                    }
-                    "done"->{dialog.dismiss();attNote("تم التحقق من الحالات المحفوظة في EMIS")}
-                    else->{dialog.dismiss();attPending=null;attNote(msg.ifBlank{"تعذّر تشغيل الغياب. افتح شاشة الغياب وتأكد من الشعبة."})}
-                }
-            }
-        }
-        val js=asset("jszip.min.js")+"\n;"+asset("attendance-mobile.js")+"\n;void window.attMobile.start("+JSONObject.quote(mode)+","+JSONObject.quote(a)+","+JSONObject.quote(b)+")"
-        web.evaluateJavascript(js){poll(0)}
-    }
-
     private lateinit var web: WebView
     private lateinit var identity: TextView
     private var pageGeneration = 0
@@ -141,7 +73,7 @@ class MainActivity : Activity() {
             .lineSequence().filter { it.isNotBlank() }.toList().takeLast(180))
     }
     private val diagnosticClock=SimpleDateFormat("HH:mm:ss", Locale.ROOT)
-    private val versionLabel = "0.5.13"
+    private val versionLabel = "0.6.3"
     private var logLinesView:TextView? = null
     private var logReportView:TextView? = null
     private var workLogDialog:AlertDialog? = null
@@ -309,6 +241,16 @@ class MainActivity : Activity() {
     }
     private var pendingWorkbookName: String? = null
     private var savePickerOpen = false
+    private lateinit var attendanceButton: Button
+    private val attendancePath="/Student/Attendance/AddAttendanceToMyStudents"
+    private var attendanceRequest = -1
+    private var selectedWorkbookBytes:String?=null
+    private var selectedWorkbookMeta:JSONObject?=null
+    private var attendanceFile: Uri? = null
+    private var filePickerAccount: String? = null
+    private lateinit var attendanceImportButton: Button
+    private var attendanceAccount: String?=null
+    private var attendanceOpenSequence = 0
     private var startBatchAfterNavigation = false
     private var exportEmptyBooks = 0
     private lateinit var refreshButton: Button
@@ -328,7 +270,7 @@ class MainActivity : Activity() {
     }
 
     private fun reloadCurrentPage() {
-        if (exportBusy || reloading) return
+        if (exportBusy || reloading || attendanceSave!=null) return
         reloading = true
         pageGeneration++
         resetLicense("جارٍ التحديث…")
@@ -343,7 +285,7 @@ class MainActivity : Activity() {
         var startY = 0f
         var tracking = false
         web.setOnTouchListener { view, event ->
-            if (collectingBatch || importCommand) return@setOnTouchListener true
+            if (collectingBatch || importCommand || attendanceSave!=null) return@setOnTouchListener true
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     tracking = !exportBusy && !reloading && isEmis(web.url) && !view.canScrollVertically(-1)
@@ -386,10 +328,12 @@ class MainActivity : Activity() {
     private val marksPath = "/Student/Assessment/FillTaughtStudentMarks"
 
     private fun updateExportButton() {
-        val ready = activeLicense && !exportBusy && !reloading
+        val ready = activeLicense && !exportBusy && !reloading && attendanceSave==null && attendanceAccount == null
+        if (::attendanceImportButton.isInitialized) attendanceImportButton.isEnabled = ready && attendanceAccount==null && filePickerAccount==null
+        if (::attendanceButton.isInitialized) attendanceButton.isEnabled = ready && attendanceAccount==null
         if (::batchButton.isInitialized) batchButton.isEnabled = ready
         if (::importButton.isInitialized) importButton.isEnabled = ready
-        if (::refreshButton.isInitialized) refreshButton.isEnabled = !exportBusy && !reloading
+        if (::refreshButton.isInitialized) refreshButton.isEnabled = !exportBusy && !reloading && attendanceAccount==null
         if (::savePendingButton.isInitialized) {
             val fileReady = !exportBusy && pendingExports.exists()
             val canResume = ready && !fileReady && hasExportCheckpoint()
@@ -397,7 +341,9 @@ class MainActivity : Activity() {
             savePendingButton.text = if(fileReady) "حفظ ملف Excel الجاهز" else "استئناف سحب الدفتر"
         }
     }
-    private fun finishExport(message: String? = null) {
+    private fun finishExport(message: String? = null, keepAttendanceOpening: Boolean = false) {
+        attendanceRequest = -1
+        if (!keepAttendanceOpening) { attendanceAccount = null; attendanceFile = null; selectedWorkbookBytes=null; selectedWorkbookMeta=null }
         holdScreenForBatchExport(false)
         holdScreenForImport(false)
         if (!startBatchAfterNavigation) {
@@ -421,7 +367,7 @@ class MainActivity : Activity() {
         pendingWorkbook = null
         pendingWorkbookName = null
         savePickerOpen = false
-        if (::batchStatusRow.isInitialized) batchStatusRow.visibility = View.GONE
+        if (::batchStatusRow.isInitialized && !keepAttendanceOpening) batchStatusRow.visibility = View.GONE
         updateExportButton()
         if (message != null && !isFinishing && !isDestroyed) Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
@@ -438,6 +384,14 @@ class MainActivity : Activity() {
         }.onFailure { finishExport("تعذّر فتح نافذة حفظ الملف.") }
     }
     private fun cancelBatch() {
+        if(attendanceSave!=null){stopAttendanceSave(false);return}
+        if (attendanceAccount != null || (exportBusy && attendanceRequest == exportGeneration && attendanceRequest >= 0)) {
+            val current=exportGeneration++
+            web.evaluateJavascript("if(window.__smartEmisAndroidExport?.id===$current) delete window.__smartEmisAndroidExport;",null)
+            exportEvent("ATTENDANCE_CANCELLED")
+            finishExport("أُلغي سحب الغياب.")
+            return
+        }
         if(startBatchAfterNavigation&&!collectingBatch){
             startBatchAfterNavigation=false
             exportEvent("cancel-opening")
@@ -455,7 +409,7 @@ class MainActivity : Activity() {
         Uri.parse(web.url ?: "").path.orEmpty().trimEnd('/').equals(marksPath, ignoreCase = true)
     private fun asset(name: String) = assets.open(name).bufferedReader().use { it.readText() }
     private fun operationCurrent(request: Int, page: Int) =
-        !isDestroyed && !isFinishing && request == exportGeneration && page == pageGeneration && onMarksPage()
+        !isDestroyed && !isFinishing && request == exportGeneration && page == pageGeneration && (onMarksPage() || (request==attendanceRequest && isEmis(web.url) && Uri.parse(web.url).path?.trimEnd('/')==attendancePath))
     private fun markPageHint(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
         web.loadUrl(home.trimEnd('/') + marksPath)
@@ -789,6 +743,12 @@ class MainActivity : Activity() {
             val from=encoded.length
             if(from==length){
                 web.evaluateJavascript("if(window.__smartEmisAndroidExport?.id===$request) delete window.__smartEmisAndroidExport;",null)
+                val selected=attendanceFile
+                if(request==attendanceRequest && selected!=null){
+                    attendanceFile=null
+                    previewAttendanceFile(selected,encoded.toString(),request,page)
+                    return
+                }
                 val bytes=runCatching { Base64.decode(encoded.toString(),Base64.DEFAULT) }.getOrNull()
                 if(bytes==null||bytes.size<4||bytes[0]!=80.toByte()||bytes[1]!=75.toByte()){
                     finishExport("ملف Excel غير صالح.")
@@ -845,23 +805,13 @@ class MainActivity : Activity() {
     @Deprecated("Android document picker callback")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
-        if(requestCode==8701||requestCode==8702){
-            val target=data?.data
-            val bytes=attBytes
-            attBytes=null
-            if(resultCode!=RESULT_OK||target==null)return
-            runCatching{
-                if(requestCode==8701){
-                    val stream=contentResolver.openInputStream(target)?:error("file")
-                    val input=stream.use{it.readBytes()}
-                    require(input.size in 1..4000000)
-                    attRun("upload",Base64.encodeToString(input,Base64.NO_WRAP))
-                }else{
-                    val out=contentResolver.openOutputStream(target)?:error("file")
-                    out.use{it.write(requireNotNull(bytes))}
-                    attNote("تم حفظ دفتر الغياب")
-                }
-            }.onFailure{attNote("تعذر فتح الملف أو حفظه")}
+        if(requestCode == 413){
+            val account=filePickerAccount
+            filePickerAccount=null
+            updateExportButton()
+            val uri=data?.data
+            if(resultCode!=RESULT_OK || uri?.scheme!="content" || !activeLicense || account==null || teacherEmail!=account || exportBusy || reloading || pendingExports.exists())return
+            inspectAttendanceFile(uri,account)
             return
         }
         if(requestCode == openWorkbookRequest) {
@@ -877,6 +827,7 @@ class MainActivity : Activity() {
         savePickerOpen=false
         pendingWorkbookName=null
         val bytes=pendingWorkbook
+        val isAttendance=attendanceRequest>=0 && attendanceRequest==exportGeneration
         val output=data?.data
         if(resultCode != RESULT_OK || output==null || bytes==null) { if(savingBatch)exportEvent("save-cancelled"); finishExport(); return }
         pendingWorkbook=null
@@ -888,7 +839,7 @@ class MainActivity : Activity() {
                 pendingExports.delete()
                 ExportForegroundService.clearReady(applicationContext)
             }
-            runOnUiThread { if(all)exportEvent(if(ok)"saved" else "save-failed"); finishExport(if(ok) (if(all) "تم حفظ دفتر العلامات."+if(empty>0) " مواد بدون بيانات: $empty." else "" else "تم حفظ تقييم واحد بصيغة Excel.") else "تعذّر حفظ الملف.") }
+            runOnUiThread { if(all)exportEvent(if(ok)"saved" else "save-failed"); finishExport(if(ok) (if(isAttendance) "تم حفظ دفتر غياب الفصل." else if(all) "تم حفظ دفتر العلامات."+if(empty>0) " مواد بدون بيانات: $empty." else "" else "تم حفظ تقييم واحد بصيغة Excel.") else "تعذّر حفظ الملف.") }
         }
     }
     private fun chooseWorkbook() {
@@ -1307,13 +1258,13 @@ class MainActivity : Activity() {
 
     private val licenseExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var licenseGeneration = 0
-    private fun resetLicense(message: String = "غير متحقق") {
+    private fun resetLicense(message: String = "غير متحقق", keepAttendanceOpening: Boolean = false) {
         licenseGeneration++
         exportGeneration++
         teacherEmail = null
         refreshWorkLog()
         activeLicense = false
-        finishExport()
+        finishExport(keepAttendanceOpening = keepAttendanceOpening)
         showLicense(message)
     }
     private fun checkLicense(email: String, page: Int) {
@@ -1326,11 +1277,6 @@ class MainActivity : Activity() {
                 teacherEmail = email
                 refreshWorkLog()
                 activeLicense = status == "active"
-                if(activeLicense && attPending!=null && attOwner==teacherEmail){
-                    val verify=attPending.orEmpty()
-                    attPending=null
-                    web.postDelayed({attRun("verify",verify)},1200)
-                }
                 updateExportButton()
                 showLicense(when (status) {
                     "active" -> "الاشتراك فعّال ✓"
@@ -1340,6 +1286,17 @@ class MainActivity : Activity() {
                     "unlicensed" -> "بدون اشتراك"
                     else -> "تعذّر التحقق"
                 }, activeLicense)
+                attendanceSave?.let { run ->
+                    if(activeLicense && run.account==email && onAttendancePage(web.url))runSavePage(run) else stopAttendanceSave(false)
+                    return@runOnUiThread
+                }
+                val expected=attendanceAccount
+                if(expected!=null){
+                    attendanceAccount=null
+                    updateExportButton()
+                    if(activeLicense && expected==email && onAttendancePage(web.url)) startAttendance()
+                    else { exportEvent("ATTENDANCE_ACCOUNT_UNVERIFIED"); finishExport("تعذّر التحقق من حساب سحب الغياب.") }
+                }
                 if(importNavigating && onMarksPage()) {
                     importNavigating = false
                     if (activeLicense && activityResumed) chooseWorkbook()
@@ -1353,10 +1310,256 @@ class MainActivity : Activity() {
             }
         }
     }
+    private data class AttendanceSave(
+        val account:String,val groups:List<JSONObject>,var index:Int=0,
+        var phase:String="OPEN",var serial:Int=0
+    )
+    private var attendanceSave:AttendanceSave?=null
+    private val pendingAttendanceKey="pending_attendance_form_v1"
+
+    private fun stopAttendanceSave(success:Boolean){
+        val run=attendanceSave ?: return
+        attendanceSave=null
+        web.evaluateJavascript("delete window.__smartEmisAndroidExport",null)
+        exportEvent(if(success)"ATTENDANCE_UPLOAD_VERIFIED" else "ATTENDANCE_UPLOAD_STOPPED",run.index,run.groups.size)
+        finishExport(if(success)"تم حفظ الغياب والتحقق منه بعد إعادة فتح السجل." else "توقف رفع الغياب. راجع آخر يوم في EMIS قبل محاولة أخرى.")
+    }
+    private fun openSavePage(run:AttendanceSave, verify:Boolean){
+        if(attendanceSave!==run)return
+        run.phase=if(verify)"OPEN_VERIFY" else "OPEN"
+        val serial=++run.serial
+        showBatchProgress("جارٍ فتح سجل الغياب للتحقق",run.index,run.groups.size)
+        web.loadUrl(home.trimEnd('/')+attendancePath)
+        nativeExportHandler.postDelayed({
+            if(attendanceSave===run && run.serial==serial)stopAttendanceSave(false)
+        },45000)
+    }
+    private fun runSavePage(run:AttendanceSave){
+        if(attendanceSave!==run || !onAttendancePage(web.url) || !activeLicense || teacherEmail!=run.account ||
+            !activityResumed){stopAttendanceSave(false);return}
+        val verify=run.phase=="OPEN_VERIFY"
+        if(!verify && run.phase!="OPEN")return
+        val job=run.groups[run.index]
+        job.put("verify",verify)
+        val ticket=ExportCheckpointStore.account(run.account+"|"+job.getString("binding")+"|"+job.getString("date")+"|"+job.getJSONArray("rows").toString())
+        if(!verify){
+            if(diagnosticPrefs.contains(pendingAttendanceKey) || !diagnosticPrefs.edit().putString(pendingAttendanceKey,ticket).putString("attendance_verify_job",job.toString()).putString("attendance_verify_account",ExportCheckpointStore.account(run.account)).commit()){stopAttendanceSave(false);return}
+        }else if(diagnosticPrefs.getString(pendingAttendanceKey,null)!=ticket){stopAttendanceSave(false);return}
+        run.phase=if(verify)"VERIFYING" else "SUBMITTING"
+        val serial=++run.serial
+        val scripts=listOf("attendance-workbook.js","attendance-months.js","attendance-save.js","attendance-live.js").joinToString("\n"){asset(it)}
+        val accountHash=ExportCheckpointStore.account(run.account)
+        val js="(function(){\n"+scripts+"\nconst tx={job:"+job.toString()+",accountHash:'$accountHash',state:'running'};window.__smartEmisAndroidExport=tx;pullLiveAttendance(tx,null).catch(()=>tx.state=tx.mutationStarted?'error':'beforeMutationError');return true;})()"
+        val started=SystemClock.elapsedRealtime()
+        fun poll(){
+            if(attendanceSave!==run || run.serial!=serial)return
+            web.evaluateJavascript("window.__smartEmisAndroidExport?.state"){raw->
+                if(attendanceSave!==run || run.serial!=serial)return@evaluateJavascript
+                when{
+                    verify && raw=="\"verified\"" -> {
+                        if(!diagnosticPrefs.edit().remove(pendingAttendanceKey).remove("attendance_verify_job").remove("attendance_verify_account").commit()){stopAttendanceSave(false);return@evaluateJavascript}
+                        run.index++
+                        exportEvent("ATTENDANCE_DAY_VERIFIED",run.index,run.groups.size)
+                        if(run.index==run.groups.size)stopAttendanceSave(true) else openSavePage(run,false)
+                    }
+                    !verify && raw=="\"beforeMutationError\"" -> {
+                        if(diagnosticPrefs.getString(pendingAttendanceKey,null)==ticket)
+                            diagnosticPrefs.edit().remove(pendingAttendanceKey).remove("attendance_verify_job").remove("attendance_verify_account").commit()
+                        stopAttendanceSave(false)
+                    }
+                    !verify && raw=="\"clicked\"" -> nativeExportHandler.postDelayed({if(attendanceSave===run && run.serial==serial)openSavePage(run,true)},2000)
+                    raw=="\"running\"" && SystemClock.elapsedRealtime()-started<45000 -> nativeExportHandler.postDelayed({poll()},300)
+                    else -> stopAttendanceSave(false)
+                }
+            }
+        }
+        web.evaluateJavascript(js){poll()}
+    }
+    private fun approveAttendance(plan:JSONObject,account:String){
+        if(account!=teacherEmail || !activeLicense || !onAttendancePage(web.url) || attendanceSave!=null || exportBusy)return
+        val changes=plan.optJSONArray("changes") ?: return
+        if(changes.length()==0)return
+        if(diagnosticPrefs.contains(pendingAttendanceKey)){
+            Toast.makeText(this,"هناك حفظ سابق غير مؤكد. راجع السجل في EMIS؛ لن يُعاد الإرسال.",Toast.LENGTH_LONG).show()
+            return
+        }
+        val groups=linkedMapOf<String,JSONObject>()
+        for(i in 0 until changes.length()){
+            val row=changes.getJSONObject(i)
+            val date=row.getString("date")
+            val key=listOf(date,row.getString("grade"),row.getString("section"),row.getString("academicYear"),row.getString("period")).toString()
+            val group=groups.getOrPut(key){JSONObject().apply {
+                for(field in listOf("date","grade","section","academicYear","period"))put(field,row.getString(field))
+                put("binding",plan.getString("binding"));put("rows",org.json.JSONArray())
+            }}
+            group.getJSONArray("rows").put(row)
+        }
+        val run=AttendanceSave(account,groups.values.sortedBy{it.getString("date")})
+        attendanceSave=run
+        updateExportButton()
+        openSavePage(run,false)
+    }
+
+    private fun inspectAttendanceFile(uri:Uri,account:String){
+        val page=pageGeneration
+        exportBusy=true
+        updateExportButton()
+        licenseExecutor.execute {
+            val encoded=runCatching {
+                requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                    val out=ByteArrayOutputStream()
+                    val buffer=ByteArray(16384)
+                    while(true){
+                        val n=input.read(buffer)
+                        if(n<0)break
+                        require(out.size()+n<=importLimitBytes)
+                        out.write(buffer,0,n)
+                    }
+                    Base64.encodeToString(out.toByteArray(),Base64.NO_WRAP)
+                }
+            }.getOrNull()
+            runOnUiThread {
+                if(isDestroyed || isFinishing || page!=pageGeneration || teacherEmail!=account)return@runOnUiThread
+                if(encoded==null){finishExport("تعذرت قراءة ملف الغياب.");return@runOnUiThread}
+
+                val local=WebView(this)
+                local.settings.apply { javaScriptEnabled=true;blockNetworkLoads=true;allowFileAccess=false;allowContentAccess=false }
+                val scripts=asset("jszip.min.js")+"\n"+asset("attendance-workbook.js")
+                val html="<meta charset=utf-8><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'unsafe-inline'\"><script>"+scripts+"\nAttendanceWorkbook.preview(Uint8Array.from(atob('$encoded'),c=>c.charCodeAt(0)),[],null,true).then(m=>window.result={m}).catch(e=>window.result={error:['NOT_XLSX','ZIP','CELL','UNBOUND','MIXED'].includes(e.message)?e.message:'STRUCTURE',sheet:e.sheet,ref:e.ref});</script>"
+                local.loadDataWithBaseURL("https://smartemis-local.invalid/",html,"text/html","UTF-8",null)
+                val started=SystemClock.elapsedRealtime()
+                fun poll(){
+                    if(isDestroyed || isFinishing || page!=pageGeneration || teacherEmail!=account){local.destroy();return}
+                    local.evaluateJavascript("window.result || null"){raw->
+                        if(page!=pageGeneration || isDestroyed || isFinishing){local.destroy();return@evaluateJavascript}
+                        val result=runCatching{JSONObject(raw)}.getOrNull()
+                        if(result==null && SystemClock.elapsedRealtime()-started<30000){
+                            nativeExportHandler.postDelayed({poll()},150);return@evaluateJavascript
+                        }
+                        local.destroy()
+                        val meta=result?.optJSONObject("m")
+                        if(meta==null){
+                            finishExport(when(result?.optString("error")){
+                                null -> "لم يكتمل فحص الملف على الجهاز في المهلة المحددة."
+                                "NOT_XLSX" -> "الملف المحدد ليس دفتر XLSX."
+                                "ZIP" -> "تعذر فتح الأرشيف المضغوط للدفتر."
+                                "UNBOUND" -> "الدفتر بلا بصمة ربط. اسحب دفترًا جديدًا من هذا الإصدار."
+                                "MIXED" -> "تختلف هوية الدفتر أو كشف الطلاب بين الأوراق."
+                                "CELL" -> "قيمة غير صالحة في ورقة «"+result.optString("sheet").take(31)+"» عند "+result.optString("ref")+"."
+                                else -> "بنية دفتر الغياب لا تطابق القالب."
+                            })
+                            return@evaluateJavascript
+                        }
+                        val owner=meta.optString("account")
+                        if(owner.isNotEmpty() && owner!=ExportCheckpointStore.account(account)){
+                            finishExport("الدفتر مرتبط بحساب معلم آخر.");return@evaluateJavascript
+                        }
+                        finishExport()
+                        attendanceFile=uri; selectedWorkbookBytes=encoded; selectedWorkbookMeta=meta
+                        attendanceButton.performClick()
+                    }
+                }
+                poll()
+            }
+        }
+    }
+
+    private fun previewAttendanceFile(uri:Uri, snapshot:String, request:Int, page:Int){
+                if(!operationCurrent(request,page))return
+                val encoded=selectedWorkbookBytes ?: run { finishExport("تعذرت قراءة الملف المحدد.");return }
+                finishExport()
+                val local=WebView(this)
+                local.settings.javaScriptEnabled=true
+                local.settings.blockNetworkLoads=true
+                local.settings.allowFileAccess=false
+                local.settings.allowContentAccess=false
+                val scripts=asset("jszip.min.js")+"\n"+asset("attendance-workbook.js")
+                val html=asset("attendance-file-review.html").replace("/* LIBRARIES */",scripts)
+                    .replace("SNAPSHOT_BASE64",snapshot).replace("FILE_BASE64",encoded)
+                local.loadDataWithBaseURL("https://smartemis-local.invalid/",html,"text/html","UTF-8",null)
+                val account=teacherEmail ?: return
+                val review=AlertDialog.Builder(this).setTitle("معاينة رفع الغياب").setView(local)
+                    .setPositiveButton("تأكيد حفظ التغييرات",null).setNegativeButton("إلغاء",null)
+                    .setOnDismissListener { local.destroy() }.show()
+                val confirm=review.getButton(AlertDialog.BUTTON_POSITIVE)
+                confirm.visibility=View.GONE
+                val deadline=SystemClock.elapsedRealtime()+30000
+                fun checkReady(){
+                    if(!review.isShowing)return
+                    local.evaluateJavascript("window.approvedAttendancePlan?.changes?.length || 0"){count->
+                        if(!review.isShowing)return@evaluateJavascript
+                        if((count.toIntOrNull()?:0)>0 && page==pageGeneration && account==teacherEmail && activeLicense)confirm.visibility=View.VISIBLE
+                        else if(SystemClock.elapsedRealtime()<deadline)nativeExportHandler.postDelayed({checkReady()},250)
+                    }
+                }
+                checkReady()
+                confirm.setOnClickListener {
+                    local.evaluateJavascript("window.approvedAttendancePlan || null"){raw->
+                        if(!review.isShowing)return@evaluateJavascript
+                        val plan=runCatching{JSONObject(raw)}.getOrNull()
+                        if((plan?.optJSONArray("changes")?.length() ?: 0)>0 && page==pageGeneration && activityResumed){
+                            review.dismiss()
+                            approveAttendance(plan!!,account)
+                        }else Toast.makeText(this,"لا توجد تغييرات مؤكدة للحفظ.",Toast.LENGTH_SHORT).show()
+                    }
+                }
+                exportEvent("ATTENDANCE_IMPORT_PREVIEW")
+    }
+
+    private fun startAttendance(){
+        if(exportBusy || !activeLicense || pendingExports.exists())return
+        val request=++exportGeneration
+        attendanceRequest=request
+        val page=pageGeneration
+        exportBusy=true
+        savingBatch=false
+        exportEmptyBooks=0
+        updateExportButton()
+        holdScreenForBatchExport(true)
+        val template=assets.open("attendance.xlsx").use { Base64.encodeToString(it.readBytes(),Base64.NO_WRAP) }
+        val scripts=listOf("jszip.min.js","attendance-workbook.js","attendance-months.js","attendance-export.js","attendance-live.js").joinToString("\n"){asset(it)}
+        val importing=attendanceFile!=null
+        val js="(function(){\n"+scripts+"\nconst tx={id:$request,accountHash:'${ExportCheckpointStore.account(teacherEmail ?: return)}',importPreview:$importing,fileMeta:${selectedWorkbookMeta?.toString()?:"null"},state:'running',stage:'جارٍ انتظار صفحة الغياب'};window.__smartEmisAndroidExport=tx;pullLiveAttendance(tx,Uint8Array.from(atob('$template'),c=>c.charCodeAt(0))).catch(()=>{tx.state='error';});return true;})()"
+        val start=SystemClock.elapsedRealtime()
+        var previousPhase=""
+        exportEvent("ATTENDANCE_BEGIN")
+        showBatchProgress("جارٍ التحقق من كشف الغياب…")
+        fun poll(){
+            if(!operationCurrent(request,page))return
+            web.evaluateJavascript("(()=>{const t=window.__smartEmisAndroidExport;return t?.id===$request?{state:t.state,stage:t.stage,phase:t.phase,done:t.done,total:t.total,semesterTotal:t.semesterTotal,filename:t.filename,size:t.base64?.length||0}:null})()"){raw->
+                if(!operationCurrent(request,page))return@evaluateJavascript
+                val state=runCatching{JSONObject(raw)}.getOrNull()
+                val length=state?.optInt("size")?:0
+                val phase=state?.optString("phase").orEmpty()
+                val total = state?.optInt("total")?.takeIf { it in 1..366 }
+                val done = total?.let { state.optInt("done").coerceIn(0,it) }
+                val semesterTotal = state?.optInt("semesterTotal")?.takeIf { it in 1..366 }
+                if(phase!=previousPhase && phase.startsWith("ATTENDANCE_")) { exportEvent(phase,done,total); previousPhase=phase }
+                when{
+                    state?.optString("state")=="empty" -> finishExport("لا توجد قيم صريحة للمقارنة أو الحفظ.")
+                    state?.optString("state")=="ready" && length in 1..outputB64Limit -> readWorkbookChunks(request,page,length,state.optString("filename","دفتر غياب الفصل.xlsx"),null)
+                    state?.optString("state")=="running" && SystemClock.elapsedRealtime()-start<1800000L -> {
+                        val label=state.optString("stage").ifBlank { "جارٍ سحب الغياب…" }
+                        val counts=if(done!=null && total!=null) " · $done / $total يومًا"+(if(semesterTotal!=null && semesterTotal>total) " حتى اليوم (الفصل $semesterTotal)" else "") else ""
+                        showBatchProgress(label+counts,done,total)
+                        nativeExportHandler.postDelayed({poll()},500)
+                    }
+                    else -> {
+                        web.evaluateJavascript("delete window.__smartEmisAndroidExport",null)
+                        finishExport(state?.optString("stage")?.takeIf { it.isNotBlank() && it.length <= 160 } ?: "توقّف سحب الغياب. راجع سجل السحب والرفع.")
+                    }
+                }
+            }
+        }
+        web.evaluateJavascript(js){poll()}
+    }
+
+    private fun onAttendancePage(url: String?): Boolean = isEmis(url) && Uri.parse(url.orEmpty()).path?.trimEnd('/')==attendancePath
+
     private fun isEmis(url: String?): Boolean = url?.let { Uri.parse(it).let { u -> u.scheme == "https" && u.host == "emis.unrwa.org" && (u.port == -1 || u.port == 443) } } == true
     private fun dp(n: Int): Int = (n * resources.displayMetrics.density).toInt()
     private fun readIdentity() {
-        resetLicense()
+        resetLicense(keepAttendanceOpening = attendanceAccount != null && onAttendancePage(web.url))
         if (!isEmis(web.url)) return
         val generation = ++pageGeneration
         val script = assets.open("identity.js").bufferedReader().use { it.readText() }
@@ -1373,12 +1576,14 @@ class MainActivity : Activity() {
                     if (email.isNotBlank()) checkLicense(email, generation)
                     else {
                         showLicense("غير متحقق")
-                        if(startBatchAfterNavigation){startBatchAfterNavigation=false;exportEvent("identity-unavailable");finishExport("تعذّر قراءة الحساب من EMIS.")}
+                        if(attendanceAccount!=null) { exportEvent("ATTENDANCE_IDENTITY_UNAVAILABLE"); finishExport("تعذّر قراءة حساب EMIS قبل سحب الغياب.") }
+                    if(startBatchAfterNavigation){startBatchAfterNavigation=false;exportEvent("identity-unavailable");finishExport("تعذّر قراءة الحساب من EMIS.")}
                     }
                 } else if (attempt < 24) web.postDelayed({ poll(attempt + 1) }, 500)
                 else {
                     identity.text = "تعذّر قراءة الحساب"
                     showLicense("غير متحقق")
+                    if(attendanceAccount!=null) { exportEvent("ATTENDANCE_IDENTITY_UNAVAILABLE"); finishExport("تعذّر قراءة حساب EMIS قبل سحب الغياب.") }
                     if(startBatchAfterNavigation){startBatchAfterNavigation=false;exportEvent("identity-timeout");finishExport("تعذّر قراءة الحساب من EMIS.")}
                 }
             }
@@ -1426,29 +1631,10 @@ class MainActivity : Activity() {
         }
         header.addView(license)
         showLicense("غير متحقق")
-        val toggle = TextView(this).apply {
-            text = "الأدوات"
-            textSize = 13f
-            gravity = Gravity.CENTER
-            setTextColor(tealText)
-            setTypeface(null, Typeface.BOLD)
-            minHeight = dp(44)
-            setPadding(dp(8),0,dp(4),0)
-            isFocusable = true
-            val attr = android.util.TypedValue()
-            if (theme.resolveAttribute(android.R.attr.selectableItemBackground, attr, true)) setBackgroundResource(attr.resourceId)
-        }
-        header.addView(toggle)
         root.addView(header)
         root.addView(View(this).apply { setBackgroundColor(Color.rgb(226,234,235)) }, LinearLayout.LayoutParams(-1, dp(1)))
-        val tools = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            setPadding(dp(8),0,dp(8),dp(2))
-        }
         refreshButton = Button(this).apply { text = "تحديث الصفحة والاشتراك"; setOnClickListener { reloadCurrentPage() } }
-        tools.addView(refreshButton)
+        root.addView(refreshButton)
         savePendingButton = Button(this).apply {
             text = "حفظ ملف Excel الجاهز"
             visibility = View.GONE
@@ -1458,18 +1644,63 @@ class MainActivity : Activity() {
                 else updateExportButton()
             }
         }
-        root.addView(savePendingButton)
-        batchButton = Button(this).apply { text = "سحب دفتر العلامات"; isEnabled = false; setOnClickListener { askBatchExport() } }
-        tools.addView(batchButton)
+        batchButton = Button(this).apply { text = "سحب العلامات"; isEnabled = false; setOnClickListener { askBatchExport() } }
+        root.addView(batchButton)
         importButton = Button(this).apply {
-            text = "رفع دفتر العلامات من Excel"
+            text = "رفع العلامات"
             isEnabled = false
-            setOnClickListener { tools.visibility=View.GONE; chooseWorkbook() }
+            setOnClickListener { chooseWorkbook() }
         }
-        tools.addView(importButton)
-        tools.addView(Button(this).apply{text="سحب ورفع الغياب";setOnClickListener{tools.visibility=View.GONE;attMenu()}})
-        tools.addView(Button(this).apply { text="سجل السحب والرفع"; setOnClickListener { showWorkLog() } })
-        root.addView(tools)
+        root.addView(importButton)
+        attendanceButton = Button(this).apply {
+            text = "سحب الغياب"
+            isEnabled = false
+            setOnClickListener {
+                if (!activeLicense || exportBusy || reloading || attendanceAccount!=null) return@setOnClickListener
+                if (pendingExports.exists()) { showPendingWorkbookChoices(); return@setOnClickListener }
+                attendanceAccount=teacherEmail ?: return@setOnClickListener
+                updateExportButton()
+                showBatchProgress("جارٍ فتح سجل الغياب…")
+                exportEvent("ATTENDANCE_OPEN")
+                val opening = ++attendanceOpenSequence
+                nativeExportHandler.postDelayed({
+                    if (!isDestroyed && !isFinishing && opening==attendanceOpenSequence && attendanceAccount!=null) {
+                        exportEvent("ATTENDANCE_OPEN_TIMEOUT")
+                        finishExport("تعذّر تأكيد فتح سجل الغياب والاشتراك. راجع السجل.")
+                    }
+                }, 30000)
+                web.loadUrl(home.trimEnd('/')+attendancePath)
+            }
+        }
+        root.addView(attendanceButton)
+        attendanceImportButton=Button(this).apply {
+            text="رفع الغياب"
+            isEnabled=false
+            setOnClickListener {
+                if(!activeLicense || exportBusy || reloading || attendanceAccount!=null)return@setOnClickListener
+                if(pendingExports.exists()){showPendingWorkbookChoices();return@setOnClickListener}
+                if(diagnosticPrefs.contains(pendingAttendanceKey)){
+                    val account=teacherEmail ?: return@setOnClickListener
+                    if(diagnosticPrefs.getString("attendance_verify_account",null)!=ExportCheckpointStore.account(account)){
+                        Toast.makeText(this@MainActivity,"يلزم الحساب الذي بدأ الحفظ لتأكيد نتيجته.",Toast.LENGTH_LONG).show()
+                        return@setOnClickListener
+                    }
+                    val job=runCatching{JSONObject(diagnosticPrefs.getString("attendance_verify_job","")!!)}.getOrNull() ?: return@setOnClickListener
+                    val recovery=AttendanceSave(account,listOf(job))
+                    attendanceSave=recovery
+                    updateExportButton()
+                    openSavePage(recovery,true)
+                    return@setOnClickListener
+                }
+                filePickerAccount=teacherEmail ?: return@setOnClickListener
+                updateExportButton()
+                runCatching { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(xlsxMime),413) }
+                    .onFailure { filePickerAccount=null;updateExportButton() }
+            }
+        }
+        root.addView(attendanceImportButton)
+        root.addView(Button(this).apply { text="سجل السحب والرفع"; setOnClickListener { showWorkLog() } })
+        root.addView(savePendingButton)
         batchStatusRow = LinearLayout(this).apply {
             orientation=LinearLayout.VERTICAL
             layoutDirection=View.LAYOUT_DIRECTION_RTL
@@ -1496,7 +1727,6 @@ class MainActivity : Activity() {
         // showImport() must point to the same row attached here before the file picker can return.
         importRow = buildImportRow()
         root.addView(importRow)
-        toggle.setOnClickListener { tools.visibility = if (tools.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
         web = WebView(this)
         web.webChromeClient = object: android.webkit.WebChromeClient() {
             override fun onJsConfirm(view: WebView, url: String, message: String, result: android.webkit.JsResult): Boolean {
@@ -1528,6 +1758,21 @@ class MainActivity : Activity() {
                 return true
             }
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
+                attendanceSave?.let { run ->
+                    if(!isEmis(url)){stopAttendanceSave(false)}
+                    else if(run.phase=="SUBMITTING"){run.phase="POST_NAV";run.serial++
+                        val serial=run.serial
+                        nativeExportHandler.postDelayed({if(attendanceSave===run && run.serial==serial)stopAttendanceSave(false)},30000)
+                    } else if(run.phase!="POST_NAV" && !onAttendancePage(url))stopAttendanceSave(false)
+                }
+                if(attendanceAccount!=null && !onAttendancePage(url)){
+                    exportEvent("ATTENDANCE_LOGIN_REDIRECT")
+                    finishExport("توقّف سحب الغياب. تحقّق من جلسة EMIS.")
+                }
+                if (exportBusy && attendanceRequest>=0 && attendanceRequest==exportGeneration) {
+                    exportEvent("ATTENDANCE_PAGE_CHANGED")
+                    finishExport("توقّف سحب الغياب لأن صفحة السجل تغيّرت.")
+                }
                 navigationEpoch++
                 pageGeneration++
                 if(collectingBatch)exportEvent("page-navigated")
@@ -1537,13 +1782,16 @@ class MainActivity : Activity() {
                     Toast.makeText(this@MainActivity,"تغيّرت صفحة EMIS. توقف الرفع؛ التفاصيل في السجل.",Toast.LENGTH_LONG).show()
                 }
                 if(importNavigating && url?.let { Uri.parse(it).path?.trimEnd('/')?.equals(marksPath,true) } != true) importNavigating=false
-                resetLicense()
+                resetLicense(keepAttendanceOpening = attendanceAccount != null && onAttendancePage(url))
                 if(startBatchAfterNavigation)showBatchProgress("جارٍ فتح صفحة العلامات…")
                 identity.text = "جارٍ تحميل الصفحة…"
             }
             override fun onPageFinished(view: WebView, url: String?) {
                 if (url != view.url || isDestroyed || finishedNavigation==navigationEpoch) return
                 finishedNavigation=navigationEpoch
+                attendanceSave?.let { run ->
+                    if(run.phase=="POST_NAV"){openSavePage(run,true);return}
+                }
                 reloading = false
                 updateExportButton()
                 if (isEmis(url)) {
@@ -1563,6 +1811,7 @@ class MainActivity : Activity() {
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
                 if (!request.isForMainFrame || isDestroyed) return
+                if(attendanceAccount!=null || (exportBusy && attendanceRequest==exportGeneration && attendanceRequest>=0)) { exportEvent("ATTENDANCE_PAGE_ERROR"); finishExport("تعذّر فتح سجل الغياب.") }
                 reloading = false
                 if(startBatchAfterNavigation){
                     exportEvent("marks-page-error");startBatchAfterNavigation=false
@@ -1614,6 +1863,7 @@ class MainActivity : Activity() {
     }
     override fun onSaveInstanceState(outState: Bundle) { runCatching { web.saveState(outState) }; super.onSaveInstanceState(outState) }
     @Deprecated("Deprecated in Java") override fun onBackPressed() {
+        if(attendanceSave!=null){stopAttendanceSave(false);return}
         if(collectingBatch||startBatchAfterNavigation) cancelBatch()
         else if(wholeImport && exportBusy) askCancelWholeImport()
         else if(web.canGoBack()) web.goBack() else super.onBackPressed()
